@@ -212,9 +212,6 @@ def _empty() -> Dict[str, Any]:
 
 _THREAD_LOCKS: Dict[str, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
-ID_KEY = "ids:next"
-SEEDED_KEY = "ids:seeded"  # fallback store only: its counter has been written once
-SEED_MARK = "ids.seeded"  # file store: ids.json has been written once; never removed by tick
 # A hook gives up on a busy lock after this long and fails open, well inside the
 # host's 30 s hook limit. An unbounded wait once queued every hook in a profile.
 LOCK_WAIT_S = 5.0
@@ -357,6 +354,11 @@ class Ledger:
         self.ctx = ctx
         self.cfg = cfg
         self._migrated = False
+        # Imported here, not at module top: id_counter reads this module's lock,
+        # write, presence and clock primitives, so a top-level import is circular.
+        from .id_counter import IdCounter
+
+        self.ids = IdCounter(self)
 
     @property
     def files(self) -> Optional[SessionFiles]:
@@ -413,23 +415,6 @@ class Ledger:
             self._migrated = (files.dir / MIGRATED).exists()
         return self._migrated
 
-    def seed_ids(self, files: SessionFiles, legacy: Dict[str, Any]) -> None:
-        """Write ``ids.json`` once, from the 0.2.x counter. Call under the ids lock.
-
-        The counter is the only durable memory of ids that gc or ``max_items``
-        already removed, so it is never rebuilt from the records that remain.
-        A malformed ``ids:next`` writes nothing: adds refuse until an operator
-        sets ``ids.json`` above every id in use.
-        """
-        old = legacy.get(ID_KEY)
-        if old is not None and not _valid_id(old):
-            logger.warning("tick: ids:next is malformed; item adds refuse until %s is set",
-                           files.root / "ids.json")
-            return
-        records = [v for k, v in legacy.items() if k.startswith(("s:", "h:"))]
-        _write_json(files.root / "ids.json", {"next": _high_water(records, old)})
-        _mark_seeded(files)
-
     def _legacy(self, key: str) -> Optional[Dict[str, Any]]:
         """The 0.2.x record for ``key`` from the shared store, if live; a full parse,
         paid only for a session's first write while migration is incomplete."""
@@ -459,8 +444,7 @@ class Ledger:
                 with open(path, encoding="utf-8-sig") as fh:
                     legacy = json.load(fh)
             with _bounded("tick:ids", files.root / "locks" / "ids.lock"):
-                if not _present(files.root / "ids.json") and not _present(files.root / SEED_MARK):
-                    self.seed_ids(files, legacy)  # once: a lost counter is never reseeded
+                self.ids.seed(legacy)  # once: a lost counter is never reseeded
             cutoff = _now() - self.cfg.session_ttl_days * 86400
             copied = failed = 0
             for k, rec in legacy.items():
@@ -532,42 +516,6 @@ def _present(path: pathlib.Path) -> bool:
     except FileNotFoundError:
         return False
     return True
-
-
-def _mark_seeded(files: SessionFiles) -> None:
-    """Record that ``ids.json`` was written. From then on, its absence is a loss."""
-    if not _present(files.root / SEED_MARK):
-        _write_json(files.root / SEED_MARK, {"at": _now()})
-
-
-def _valid_id(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool) and v > 0
-
-
-def _read_ids(files: SessionFiles) -> "tuple[bool, Optional[int]]":
-    """(exists, next) for ``ids.json``; next is None when the file is malformed.
-    An I/O error other than a missing file raises."""
-    try:
-        text = (files.root / "ids.json").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return False, None
-    try:
-        doc = json.loads(text)
-    except ValueError:
-        return True, None
-    nxt = doc.get("next") if isinstance(doc, dict) else None
-    return True, (nxt if _valid_id(nxt) else None)
-
-
-def _high_water(records: Any, counter: Any = None) -> int:
-    """One above every item id in ``records`` and the old counter, if valid."""
-    best = counter - 1 if _valid_id(counter) else 0
-    for rec in records:
-        if isinstance(rec, dict):
-            for item in rec.get("items") or []:
-                if isinstance(item, dict) and _valid_id(item.get("id")):
-                    best = max(best, item["id"])
-    return best + 1
 
 
 def _history_last_ts(history: Any) -> Optional[float]:
@@ -982,61 +930,6 @@ class Tick:
         out["until"] = until
         return out
 
-    def _alloc_id(self, data: Dict[str, Any]) -> int:
-        """Next profile-wide item id. Ids are unique across sessions, so inheritance
-        after compaction never has to renumber an id the agent already saw.
-        Called inside the session lock; the process lock file (when present)
-        also serializes other processes."""
-        state = self.ledger.ctx.state
-        files = self.ledger.files
-        own = _high_water([data])
-        if files is not None:  # a small file of its own: never a rewrite of the shared store
-            with _bounded("tick:ids", files.root / "locks" / "ids.lock"):
-                exists, nxt = _read_ids(files)
-                if (not exists and not self.ledger.migrated(files)
-                        and not _present(files.root / SEED_MARK)):
-                    self.ledger.seed_ids(files, self._legacy_store())  # migration has not run yet
-                    exists, nxt = _read_ids(files)
-                if nxt is None:  # missing after its first write, or malformed
-                    raise ValueError("tick: ids.json is missing or malformed; refusing to "
-                                     "allocate an id (set next above every id in use)")
-                nxt = max(nxt, own)
-                _write_json(files.root / "ids.json", {"next": nxt + 1})
-                _mark_seeded(files)  # also covers a counter an operator wrote by hand
-                return nxt
-        with _bounded("tick:ids", None):
-            nxt = state.get(ID_KEY)
-            if nxt is None and not state.get(SEEDED_KEY):
-                if own > 1 or self._fallback_has_ids():
-                    raise ValueError("tick: ids:next is missing from a store that holds item "
-                                     "ids; refusing to allocate an id (set ids:next above them)")
-                nxt = 1  # this store's first id: no record holds an item id
-            elif not _valid_id(nxt):
-                raise ValueError("tick: ids:next is missing or malformed; refusing to allocate an id")
-            nxt = max(nxt, own)
-            state.set(ID_KEY, nxt + 1)
-            if not state.get(SEEDED_KEY):
-                state.set(SEEDED_KEY, True)
-            return nxt
-
-    def _fallback_has_ids(self) -> bool:
-        """Whether a fallback store with a file already holds an item id. Records
-        written by tick before ``ids:seeded`` existed carry ids but no marker. A
-        store without a file cannot be listed (accepted risk: docs/design.md)."""
-        records = self._legacy_store()
-        return _high_water([v for k, v in records.items() if k.startswith(("s:", "h:"))]) > 1
-
-    def _legacy_store(self) -> Dict[str, Any]:
-        """The whole 0.2.x shared store, {} when absent. A read error raises."""
-        path = getattr(self.ledger.ctx.state, "path", None)
-        if path is None or not pathlib.Path(path).exists():
-            return {}
-        with open(path, encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            raise ValueError("tick: shared store is not an object")
-        return data
-
     def command(self, raw: str = "") -> str:
         """/tz [Area/City [days] | home]"""
         if not (self.cfg.enabled and self.cfg.client_timezone):
@@ -1192,7 +1085,7 @@ class Tick:
                 item["due"] = now + max(0.0, float(after)) * 60
             except (TypeError, ValueError):
                 return {"ok": False, "error": "after_minutes must be a number"}
-        item["id"] = self._alloc_id(data)
+        item["id"] = self.ledger.ids.allocate(data)
         data["items"].append(item)
         return {"ok": True, "id": item["id"]}
 
