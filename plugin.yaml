@@ -1,5 +1,5 @@
 name: tick
-version: "0.3.2"
+version: "0.3.3"
 manifest_version: 2
 api_version: 1
 license: MIT
@@ -75,7 +75,7 @@ config_schema:
   max_items:
     type: int
     default: 60
-    description: Ledger items kept per session; open items are kept first.
+    description: Ledger items kept per session; closed items are evicted first, and a full ledger refuses new adds.
   reconcile_lines:
     type: int
     default: 8

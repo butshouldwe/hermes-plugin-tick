@@ -24,6 +24,8 @@ default.
 | Migrate once at register; a record already in `sessions/` wins | A session that wrote first is never overwritten; a failed run repeats on the next start | Lazy per-session fallback reads (a full store parse on every new session) |
 | Client-zone reads are cached on the store file's (inode, mtime, size) | Every turn resolves the zone, and each `get` parses the whole store | Reading on every turn |
 | Item ids come from one profile-wide counter; inheritance merges without renumbering | A child session may hold entries before its first turn, and an id the agent has seen must never change meaning | Replacing the child with the parent; renumbering child ids |
+| Every due check renders; `reconcile_lines` caps only the summaries (observations, open list) | A busy session must not starve its oldest reminders; a reminder that never renders is invisible loss | Slicing the due list to the render window, silently |
+| Open items are never evicted; an add refuses once open items fill `max_items`, and closed history goes first | A recorded obligation is never lost without an error the caller can see | Slicing the lowest ids off a full ledger (silent loss); unbounded growth |
 | Hashed session keys use the `h:` prefix, raw keys `s:` | Disjoint namespaces, so no alias | An `s:h:` prefix |
 | `enabled: false` also removes the tool and `/tz`, and both refuse at call time | A master switch covers all behaviour | Gating hooks only |
 | Zone resolution: override, then fresh device report, then home | An explicit statement beats inference; the device beats a static default | Device only (fails on messaging and terminal surfaces) |
@@ -51,6 +53,10 @@ default.
   inheritance runs once.
 - An id returned by `add` always names the same item, across sessions and
   inheritance.
+- Every due check renders on every reconcile; the render window bounds only
+  the summaries.
+- A full ledger never evicts an open item: the add refuses with an error and
+  says how to make room; only closed items are evicted.
 - Every `DEFAULTS` key is in `config_schema` with the same default, and in the
   README.
 - A malformed higher-priority zone record never hides a valid lower one.

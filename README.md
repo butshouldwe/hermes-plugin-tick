@@ -69,9 +69,11 @@ best effort and cannot recognise every secret.
 
 Retention: records for sessions idle longer than `session_ttl_days` (30) are
 dropped, and each session keeps at most `max_observations` (40) and
-`max_items` (60) entries. Disabling the plugin stops new recording but does
-**not** delete what is already stored; remove the profile's plugin state
-directory to purge it.
+`max_items` (60) entries. Open items are never dropped: closed items are
+evicted first, and once open items fill the ledger, adding another is
+refused with an error until one is closed or `max_items` rises. Disabling
+the plugin stops new recording but does **not** delete what is already
+stored; remove the profile's plugin state directory to purge it.
 
 Upgrading from 0.2.x copies each live session record out of `state.json` into
 `sessions/` on the first start. If a copy fails, the next start retries it.
@@ -115,7 +117,7 @@ Settings live under `plugins.entries.tick.settings` in the profile's
 | `ignore` | `[]` | Tool-name globs never recorded |
 | `observation_details` | `false` | Also record a short summary of tool arguments. See "What is stored" below |
 | `max_observations` | `40` | Observations kept per session |
-| `max_items` | `60` | Ledger items kept per session. Open items are kept first |
+| `max_items` | `60` | Ledger items kept per session. Closed items are evicted first; a full ledger refuses new adds |
 | `reconcile_lines` | `8` | Maximum lines per reconcile section |
 | `session_ttl_days` | `30` | Drop records for sessions idle longer than this |
 | `client_timezone` | `true` | Use your device zone or `/tz` override before the home zone |
