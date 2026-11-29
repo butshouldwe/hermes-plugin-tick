@@ -216,8 +216,6 @@ _THREAD_LOCKS_GUARD = threading.Lock()
 # host's 30 s hook limit. An unbounded wait once queued every hook in a profile.
 LOCK_WAIT_S = 5.0
 _STRIPES = 64  # lock files per profile; two sessions share one only by hash collision
-MIGRATED = ".migrated-0.3"
-LEGACY_COMPACTED = ".legacy-compacted-0.3.1"
 _MAX_ANCESTORS = 16  # ledgers one turn may read while catching up on inheritance
 
 
@@ -353,12 +351,14 @@ class Ledger:
     def __init__(self, ctx: Any, cfg: Settings):
         self.ctx = ctx
         self.cfg = cfg
-        self._migrated = False
-        # Imported here, not at module top: id_counter reads this module's lock,
-        # write, presence and clock primitives, so a top-level import is circular.
+        # Imported here, not at module top: id_counter and migration read this
+        # module's lock, write, presence and clock primitives, so a top-level
+        # import is circular.
         from .id_counter import IdCounter
+        from .migration import Migration
 
         self.ids = IdCounter(self)
+        self.migration = Migration(self)
 
     @property
     def files(self) -> Optional[SessionFiles]:
@@ -386,8 +386,8 @@ class Ledger:
             data = self.ctx.state.get(key)
         else:
             data = files.get(key)
-            if data is None and not self.migrated(files):
-                data = self._legacy(key)  # migration incomplete: carry the 0.2.x ledger
+            if data is None and not self.migration.done(files):
+                data = self.migration.legacy_record(key)  # upgrade incomplete: carry the 0.2.x ledger
         base = _empty()
         if isinstance(data, dict):
             base.update(data)
@@ -413,104 +413,6 @@ class Ledger:
             files.set(_key(session_id), data)
         else:
             self.ctx.state.set(_key(session_id), data)
-
-    def migrated(self, files: SessionFiles) -> bool:
-        if not self._migrated:
-            self._migrated = (files.dir / MIGRATED).exists()
-        return self._migrated
-
-    def _legacy(self, key: str) -> Optional[Dict[str, Any]]:
-        """The 0.2.x record for ``key`` from the shared store, if live; a full parse,
-        paid only for a session's first write while migration is incomplete."""
-        rec = self.ctx.state.get(key)
-        cutoff = _now() - self.cfg.session_ttl_days * 86400
-        if isinstance(rec, dict) and rec.get("touched", _now()) >= cutoff:
-            return rec
-        return None
-
-    def migrate(self) -> int:
-        """Once per profile: copy live session records out of the shared store.
-
-        Records already in ``SessionFiles`` win: a session that wrote first loaded
-        its legacy record through ``_legacy``, so it already carries it. A record
-        that fails is skipped and the marker is not written, so the next start
-        retries it. Returns the number of records copied.
-        """
-        files = self.files
-        if files is None or (files.dir / MIGRATED).exists():
-            return 0
-        with _bounded("tick:migrate", files.root / "locks" / "migrate.lock", wait=120):
-            if (files.dir / MIGRATED).exists():
-                return 0
-            legacy: Dict[str, Any] = {}
-            path = getattr(self.ctx.state, "path", None)
-            if path is not None and pathlib.Path(path).exists():
-                with open(path, encoding="utf-8-sig") as fh:
-                    legacy = json.load(fh)
-            with _bounded("tick:ids", files.root / "locks" / "ids.lock"):
-                self.ids.seed(legacy)  # once: a lost counter is never reseeded
-            cutoff = _now() - self.cfg.session_ttl_days * 86400
-            copied = failed = 0
-            for k, rec in legacy.items():
-                if not k.startswith(("s:", "h:")) or not isinstance(rec, dict):
-                    continue
-                if rec.get("touched", _now()) < cutoff:
-                    continue
-                try:
-                    with _bounded(k, files.lock_file(k)):
-                        if files.get(k) is None:
-                            files.set(k, rec)
-                            copied += 1
-                except Exception as exc:
-                    failed += 1
-                    logger.warning("tick: migration kept %s in the shared store: %s", k, exc)
-            if failed == 0:
-                _write_json(files.dir / MIGRATED, {"copied": copied, "at": _now()})
-                self._migrated = True
-            return copied
-
-    def compact_legacy(self) -> None:
-        """Remove only tombstones and session copies with a verified destination."""
-        files = self.files
-        path = getattr(self.ctx.state, "path", None)
-        # Do not rewrite on hosts where _bounded cannot share PluginState's flock.
-        if files is None or path is None or os.name != "posix":
-            return
-        marker = files.dir / LEGACY_COMPACTED
-        if _present(marker) or not _present(files.dir / MIGRATED):
-            return
-        path = pathlib.Path(path)
-        with _bounded("tick:migrate", files.root / "locks" / "migrate.lock", wait=120):
-            if _present(marker) or not _present(files.dir / MIGRATED):
-                return
-            # Dashboard and /tz writers use the host's sibling lock, not migrate.lock.
-            with _bounded(str(path), path.with_name(f".{path.name}.lock")):
-                try:
-                    with path.open(encoding="utf-8-sig") as fh:
-                        legacy = json.load(fh)
-                except FileNotFoundError:
-                    legacy = {}
-                if not isinstance(legacy, dict):
-                    raise ValueError("tick: state.json root must be an object")
-                kept = {}
-                for key, value in legacy.items():
-                    if key.startswith("client:"):
-                        kept[key] = value
-                        continue
-                    if value is None:
-                        continue
-                    if isinstance(value, dict) and key.startswith(("s:", "h:")):
-                        try:
-                            doc = files.read(files.path(key))
-                        except (OSError, ValueError):
-                            doc = None  # keep the source when the destination is unreadable
-                        if doc is not None and doc["key"] == key:
-                            continue
-                    kept[key] = value
-                if len(kept) != len(legacy):
-                    _write_json(path, kept, sync=True)
-                # A process interrupted before this write can repeat the filter safely.
-                _write_json(marker, {"at": _now()}, sync=True)
 
 
 def _present(path: pathlib.Path) -> bool:
@@ -1204,11 +1106,11 @@ def register(ctx: Any) -> None:
     plugin = Tick(ctx)
     if plugin.cfg.enabled and plugin.cfg.ledger:
         try:
-            plugin.ledger.migrate()
+            plugin.ledger.migration.run()
         except Exception as exc:  # fail open: hooks read legacy records until a start succeeds
             logger.warning("tick: session migration incomplete: %s", exc)
         try:
-            plugin.ledger.compact_legacy()
+            plugin.ledger.migration.compact()
         except Exception as exc:
             logger.warning("tick: legacy state compaction incomplete (%s)", type(exc).__name__)
     ctx.register_hook("pre_llm_call", plugin.pre_llm_call)

@@ -106,7 +106,7 @@ def test_a_failed_migration_still_seeds_the_counter(monkeypatch, tmp_path):
     monkeypatch.setattr(tick.SessionFiles, "set", refuse_parent)
     ctx, _ = _dir_ctx(monkeypatch, tmp_path, legacy)
     assert json.loads((tmp_path / "plugin-data" / "state.json").read_bytes()) == legacy
-    assert not _ledger(ctx).migrated(_ledger(ctx).files)
+    assert not _ledger(ctx).migration.done(_ledger(ctx).files)
     assert call_tool(ctx, sid="other", action="add", kind="open", text="o")["id"] == 6
 
 
@@ -180,7 +180,7 @@ def _half_migrated(monkeypatch, tmp_path):
 
     monkeypatch.setattr(tick.SessionFiles, "set", refuse_stuck)
     ctx, clock = _dir_ctx(monkeypatch, tmp_path, legacy)
-    assert not _ledger(ctx).migrated(_ledger(ctx).files)
+    assert not _ledger(ctx).migration.done(_ledger(ctx).files)
     return ctx, legacy
 
 
@@ -199,8 +199,8 @@ def test_a_restart_does_not_reseed_a_lost_counter(monkeypatch, tmp_path):
     assert call_tool(ctx, sid="a", action="add", kind="open", text="a")["id"] == 5
     ids = _ledger(ctx).files.root / "ids.json"
     ids.unlink()
-    tick.register(ctx)  # a new process runs migrate() again
-    _ledger(ctx).migrate()
+    tick.register(ctx)  # a new process runs the upgrade again
+    _ledger(ctx).migration.run()
     assert not ids.exists()
     assert call_tool(ctx, sid="b", action="add", kind="open", text="c")["ok"] is False
 

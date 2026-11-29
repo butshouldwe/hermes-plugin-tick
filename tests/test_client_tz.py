@@ -221,6 +221,19 @@ def test_backend_and_agent_share_the_state_key():
     assert api.DEVICE_KEY == tick.DEVICE_KEY
 
 
+@pytest.mark.parametrize("name", [None, 5, True, b"UTC", "", "UTC", "GMT",
+                                  "America/New_York", "Asia/Tokyo", "Etc/GMT+5",
+                                  "Not/AZone", "America/New_York ", " america/new_york",
+                                  "utc", "UTC+5", "+05:00", "x" * 64, "x" * 65,
+                                  "America/" + "a" * 56])
+def test_zone_validation_rule_parity_across_halves(name):
+    """The agent half (_zone) and the dashboard backend (_valid_zone) must accept and
+    reject the same names. The dashboard file is spec-loaded standalone, so the shared
+    rule cannot live in code; this pins the two copies together."""
+    api = _api()
+    assert (tick._zone(name) is not None) == api._valid_zone(name)
+
+
 # --- Review regressions (v0.2) ------------------------------------------------------
 
 

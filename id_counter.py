@@ -108,7 +108,7 @@ class IdCounter:
         if files is not None:  # a small file of its own: never a rewrite of the shared store
             with _bounded("tick:ids", files.root / "locks" / "ids.lock"):
                 exists, nxt = _read_ids(files.root)
-                if not exists and not self.ledger.migrated(files):
+                if not exists and not self.ledger.migration.done(files):
                     self.seed(self._legacy_store())  # migration has not run yet
                     exists, nxt = _read_ids(files.root)
                 if nxt is None:  # missing after its first write, or malformed

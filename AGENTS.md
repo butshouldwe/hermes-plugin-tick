@@ -8,7 +8,7 @@ A standalone Hermes plugin in three halves that share one state store:
 
 | Half | Files |
 | --- | --- |
-| Agent | `__init__.py`, `id_counter.py`, `plugin.yaml` |
+| Agent | `__init__.py`, `id_counter.py`, `migration.py`, `plugin.yaml` |
 | Dashboard backend | `dashboard/plugin_api.py`, `dashboard/manifest.json` |
 | Desktop companion | `desktop/plugin.js` |
 

@@ -67,6 +67,10 @@ default.
   `/tz`.
 - The backend never writes on invalid input and shares `DEVICE_KEY` with the
   hooks.
+- Zone validation agrees across halves: the agent half and the dashboard
+  backend accept and reject the same names. The dashboard file is
+  spec-loaded standalone, so a parity test pins the two copies together
+  instead of shared code.
 
 ## Known limits
 
