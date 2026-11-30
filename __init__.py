@@ -210,8 +210,15 @@ def _empty() -> Dict[str, Any]:
     return {"last": None, "obs": [], "items": [], "compacted": False}
 
 
-_THREAD_LOCKS: Dict[str, threading.Lock] = {}
+# Thread-lock pool, bounded by name count. Names are session keys, so an
+# unbounded dict would grow one lock per session a long-lived process ever saw.
+# Each entry is [lock, use count]; the count rises under the guard before the
+# acquire and falls after the release, and an entry may leave the pool only at
+# use count zero, so one name can never hold two live locks. The fcntl file
+# lock stays the cross-process authority.
+_THREAD_LOCKS: Dict[str, List[Any]] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS_CAP = 512
 # A hook gives up on a busy lock after this long and fails open, well inside the
 # host's 30 s hook limit. An unbounded wait once queued every hook in a profile.
 LOCK_WAIT_S = 5.0
@@ -219,9 +226,31 @@ _STRIPES = 64  # lock files per profile; two sessions share one only by hash col
 _MAX_ANCESTORS = 16  # ledgers one turn may read while catching up on inheritance
 
 
-def _thread_lock(name: str) -> threading.Lock:
+@contextlib.contextmanager
+def _thread_lock_held(name: str, wait: float):
+    """Hold ``name``'s thread lock for the block, giving up after ``wait`` seconds."""
     with _THREAD_LOCKS_GUARD:
-        return _THREAD_LOCKS.setdefault(name, threading.Lock())
+        entry = _THREAD_LOCKS.get(name)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _THREAD_LOCKS[name] = entry
+        entry[1] += 1
+    lock = entry[0]
+    if not (lock.acquire(timeout=wait) if wait > 0 else lock.acquire(blocking=False)):
+        _thread_lock_dropped(name, entry)
+        raise TimeoutError(f"tick: lock {name!r} busy for {wait:g}s")
+    try:
+        yield
+    finally:
+        lock.release()
+        _thread_lock_dropped(name, entry)
+
+
+def _thread_lock_dropped(name: str, entry: List[Any]) -> None:
+    with _THREAD_LOCKS_GUARD:
+        entry[1] -= 1
+        if entry[1] == 0 and len(_THREAD_LOCKS) > _THREAD_LOCKS_CAP:
+            del _THREAD_LOCKS[name]
 
 
 @contextlib.contextmanager
@@ -233,33 +262,30 @@ def _bounded(name: str, lock_file: Optional[pathlib.Path], wait: Optional[float]
     """
     wait = LOCK_WAIT_S if wait is None else wait
     deadline = time.monotonic() + wait
-    lock = _thread_lock(name)
-    if not (lock.acquire(timeout=wait) if wait > 0 else lock.acquire(blocking=False)):
-        raise TimeoutError(f"tick: lock {name!r} busy for {wait:g}s")
-    fh = None
-    try:
-        fcntl = None
-        if lock_file is not None:
-            try:
-                import fcntl  # noqa: F811
-            except ImportError:  # Windows: the thread lock only
-                fcntl = None
-        if fcntl is not None and lock_file is not None:
-            lock_file.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(lock_file, "a+")
-            while True:
+    with _thread_lock_held(name, wait):
+        fh = None
+        try:
+            fcntl = None
+            if lock_file is not None:
                 try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"tick: {lock_file.name} busy for {wait:g}s")
-                    time.sleep(0.005)
-        yield
-    finally:
-        if fh is not None:
-            fh.close()  # closing releases the flock
-        lock.release()
+                    import fcntl  # noqa: F811
+                except ImportError:  # Windows: the thread lock only
+                    fcntl = None
+            if fcntl is not None and lock_file is not None:
+                lock_file.parent.mkdir(parents=True, exist_ok=True)
+                fh = open(lock_file, "a+")
+                while True:
+                    try:
+                        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"tick: {lock_file.name} busy for {wait:g}s")
+                        time.sleep(0.005)
+            yield
+        finally:
+            if fh is not None:
+                fh.close()  # closing releases the flock
 
 
 def _write_json(path: pathlib.Path, obj: Any, *, sync: bool = False) -> None:
@@ -327,6 +353,10 @@ class SessionFiles:
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         doc = self.read(self.path(key))
+        if doc is not None and doc["key"] != key:
+            # A swapped or collided file must never hand one session's record to
+            # another; raise so callers fail open, exactly like a malformed file.
+            raise ValueError(f"tick: session file key mismatch {self.path(key).name}")
         return doc["record"] if doc else None
 
     def set(self, key: str, record: Dict[str, Any]) -> None:
@@ -1116,12 +1146,14 @@ def register(ctx: Any) -> None:
     ctx.register_hook("pre_llm_call", plugin.pre_llm_call)
     ctx.register_hook("post_tool_call", plugin.post_tool_call)
     ctx.register_hook("pre_auxiliary_call", plugin.pre_auxiliary_call)
-    if Settings(ctx).enabled and Settings(ctx).ledger:
+    # The instance already holds the settings (Tick.__init__); re-reading the
+    # store for the two end-of-register checks built Settings twice more.
+    if plugin.cfg.enabled and plugin.cfg.ledger:
         ctx.register_tool(
             name=TOOL_NAME, toolset="tick", schema=TOOL_SCHEMA, handler=plugin.tool,
             description=TOOL_SCHEMA["description"], emoji="✓",
         )
-    if Settings(ctx).enabled and Settings(ctx).client_timezone and hasattr(ctx, "register_command"):
+    if plugin.cfg.enabled and plugin.cfg.client_timezone and hasattr(ctx, "register_command"):
         ctx.register_command(
             "tz", plugin.command, description="Show or set your current time zone for tick",
             args_hint="[Area/City [days] | home]",

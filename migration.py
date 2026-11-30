@@ -40,6 +40,16 @@ MIGRATED = ".migrated-0.3"
 LEGACY_COMPACTED = ".legacy-compacted-0.3.1"
 
 
+def state_lock_path(path: pathlib.Path) -> pathlib.Path:
+    """The sibling lock the host's PluginState writers take for ``state.json``.
+
+    ``hermes_cli.plugins_state._locked_plugin_state`` locks exactly
+    ``path.with_name(f".{path.name}.lock")`` with ``flock(LOCK_EX)``. The suite
+    cross-checks this against the real host module when it is importable.
+    """
+    return path.with_name(f".{path.name}.lock")
+
+
 class Migration:
     """One-shot upgrade from the 0.2.x shared store to the file store.
 
@@ -122,8 +132,10 @@ class Migration:
         with _bounded("tick:migrate", files.root / "locks" / "migrate.lock", wait=120):
             if _present(marker) or not _present(files.dir / MIGRATED):
                 return
-            # Dashboard and /tz writers use the host's sibling lock, not migrate.lock.
-            with _bounded(str(path), path.with_name(f".{path.name}.lock")):
+            # Dashboard and /tz writers use the host's sibling lock, not migrate.lock
+            # (state_lock_path: the exact file and flock type hermes_cli's
+            # PluginState writers take).
+            with _bounded(str(path), state_lock_path(path)):
                 try:
                     with path.open(encoding="utf-8-sig") as fh:
                         legacy = json.load(fh)

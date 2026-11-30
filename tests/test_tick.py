@@ -921,3 +921,72 @@ def test_an_inheritance_cycle_terminates(monkeypatch, tmp_path):
     files.set("s:y", {**tick._empty(), "last": T0, "inherit_from": ["x"]})
     turn(ctx, sid="z", parent="x")
     assert "inherit_from" not in files.get("s:z")
+
+
+# --- state internals ------------------------------------------------------------
+
+
+def test_session_get_refuses_a_file_holding_another_key(tmp_path):
+    files = tick.SessionFiles(tmp_path)
+    files.set("s:one", {"touched": T0})
+    files.path("s:one").write_text(json.dumps({"key": "s:two", "record": {"touched": T0}}))
+    with pytest.raises(ValueError):
+        files.get("s:one")
+    # The same document is still readable under the key it names.
+    files.set("s:two", {"touched": T0})
+    assert files.get("s:two") == {"touched": T0}
+
+
+def test_register_builds_settings_once(monkeypatch):
+    seen = []
+
+    class CountingSettings(tick.Settings):
+        def __init__(self, ctx):
+            seen.append(1)
+            super().__init__(ctx)
+
+    monkeypatch.setattr(tick, "Settings", CountingSettings)
+    ctx = FakeCtx({"timezone": "America/New_York"})
+    tick.register(ctx)
+    assert len(seen) == 1
+
+
+def test_thread_lock_pool_stays_bounded(monkeypatch):
+    monkeypatch.setattr(tick, "_THREAD_LOCKS_CAP", 32, raising=False)
+    tick._THREAD_LOCKS.clear()
+    try:
+        for i in range(200):
+            with tick._bounded(f"tick:test:{i}", None, wait=0.5):
+                pass
+        assert 0 < len(tick._THREAD_LOCKS) <= 32
+    finally:
+        tick._THREAD_LOCKS.clear()
+
+
+def test_thread_lock_pool_eviction_never_breaks_exclusion(monkeypatch):
+    monkeypatch.setattr(tick, "_THREAD_LOCKS_CAP", -1, raising=False)  # maximal eviction pressure
+    tick._THREAD_LOCKS.clear()
+    depth = [0]
+    overlaps = []
+    n = 6
+    barrier = threading.Barrier(n)
+
+    def worker():
+        barrier.wait()
+        for _ in range(200):
+            with tick._bounded("tick:test:hot", None, wait=30):
+                depth[0] += 1
+                if depth[0] != 1:
+                    overlaps.append(depth[0])
+                time.sleep(0.001)  # widen the window so a second entry cannot hide
+                depth[0] -= 1
+
+    threads = [threading.Thread(target=worker) for _ in range(n)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    try:
+        assert overlaps == []
+    finally:
+        tick._THREAD_LOCKS.clear()

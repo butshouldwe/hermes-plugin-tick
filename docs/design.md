@@ -45,6 +45,13 @@ default.
   has a `data_dir`; no lock wait exceeds `LOCK_WAIT_S`.
 - gc never runs under a session lock, and re-reads each candidate under its
   own lock before deleting it.
+- A session file whose embedded key is not the requested one raises; it is
+  never read as another session's record.
+- The thread-lock pool holds at most `_THREAD_LOCKS_CAP` names; one entry can
+  leave it only at use count zero, so a name never holds two live locks.
+- The compaction read of the legacy store takes exactly the sibling lock the
+  host's `PluginState` writers take (`state_lock_path`); the suite cross-checks
+  it against `hermes_cli` when importable.
 - Inheritance names its parents in `inherit_from`. A parent that fails to
   read stays listed and a later turn retries it, without the host repeating
   `parent_session_id`. A parent still waiting on its own ancestors hands them

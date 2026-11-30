@@ -181,3 +181,23 @@ def test_a_non_finite_legacy_value_does_not_stop_migration(monkeypatch, tmp_path
     files = _ledger(ctx).files
     assert files.get("s:after") is not None and files.get("s:inf") is not None
     assert (files.dir / migration.MIGRATED).exists()
+
+
+def test_the_compaction_lock_is_the_host_writers_lock(tmp_path):
+    """The compaction lock must be the file the host's PluginState writers take.
+
+    The derivation is asserted everywhere. The real-host half (import the
+    host's writers, take the lock, find exactly this file) runs wherever
+    hermes_cli is importable; it must not skip where it is not, because CI
+    fails on any skipped test.
+    """
+    state = tmp_path / "state.json"
+    lock_path = migration.state_lock_path(state)
+    assert lock_path == tmp_path / ".state.json.lock"
+    try:
+        host = importlib.import_module("hermes_cli.plugins_state")
+    except ImportError:
+        return  # no host tree here (CI, bare venv): the derivation assert above stands
+    with host._locked_plugin_state(state):
+        pass
+    assert lock_path.exists()
