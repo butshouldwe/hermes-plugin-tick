@@ -1,0 +1,11 @@
+name: Question
+description: How do I use this project?
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: Include the command or config you are using and its output.
+    validations:
+      required: true
