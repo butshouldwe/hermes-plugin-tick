@@ -46,4 +46,9 @@ agents should read `AGENTS.md` first.
 ## License
 
 By contributing, you agree that your contribution is licensed under the MIT
-License in `LICENSE`.
+License in `LICENSE`. There is no CLA and no DCO: inbound equals outbound.
+
+## AI-assisted contributions
+
+AI-assisted contributions are welcome. Disclose the assistance in the pull
+request template, and you own the change.
