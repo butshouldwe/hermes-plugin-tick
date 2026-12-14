@@ -12,7 +12,9 @@ vulnerability" under the Security tab at
 [github.com/butshouldwe/hermes-plugin-tick/security/advisories/new](https://github.com/butshouldwe/hermes-plugin-tick/security/advisories/new).
 Do not open a public issue for a suspected vulnerability.
 
-Expect an acknowledgment within 7 days.
+Expect an acknowledgment within 7 days; for high and critical reports a fix
+or mitigation plan within 30 days; coordinated public disclosure within 90
+days.
 
 ## Scope
 
