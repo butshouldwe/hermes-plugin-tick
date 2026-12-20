@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from test_tick import FakeCtx, T0, HOUR, Clock, call_tool, tick, turn
+from test_tick import DirState, FakeCtx, T0, HOUR, Clock, call_tool, tick, turn
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DAY = 24 * HOUR
@@ -207,6 +207,97 @@ def test_backend_routes_post_and_get():
     assert c.post("/client", json={"timezone": "Asia/Tokyo"}).json()["ok"] is True
     assert c.get("/client").json()["device"]["tz"] == "Asia/Tokyo"
     assert c.post("/client", json={"timezone": "bad"}).status_code == 400
+
+
+def _test_client(api, st):
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    api._state = lambda: st
+    app = fastapi.FastAPI()
+    app.include_router(api.router)
+    return TestClient(app)
+
+
+@pytest.mark.parametrize("source", [
+    "abc\ud800", "\udfff", "a" * 31 + "\ud800", "a" * 32 + "\ud800",
+    "x" * 40 + "\udc00",
+])
+def test_backend_post_refuses_surrogate_source_without_writing(source, tmp_path):
+    api = _api()
+    st = DirState(tmp_path)
+    before = b'{"client:device":{"tz":"UTC","seen":1,"source":"desktop"}}'
+    st.path.write_bytes(before)
+    c = _test_client(api, st)
+    raw = json.dumps({"timezone": "UTC", "source": source}).encode("ascii")
+    res = c.post("/client", content=raw, headers={"content-type": "application/json"})
+    assert res.status_code == 400
+    assert "surrogate" in res.json()["detail"]
+    assert st.path.read_bytes() == before
+
+
+def test_backend_refuses_surrogate_pair_split_by_source_truncation():
+    api = _api()
+    st = MemState()
+    body = {"timezone": "UTC", "source": "a" * 31 + "\ud83d\ude00"}
+    out = api.record_device_zone(st, body, T0)
+    assert out["ok"] is False and "surrogate" in out["error"]
+    assert st.data == {}
+
+
+def test_backend_post_accepts_valid_unicode_source(tmp_path):
+    api = _api()
+    st = DirState(tmp_path)
+    c = _test_client(api, st)
+    res = c.post("/client", json={"timezone": "UTC", "source": "café 🐈"})
+    assert res.status_code == 200
+    assert st._all()["client:device"]["source"] == "café 🐈"
+
+
+def test_backend_get_escapes_preloaded_surrogate_source_and_keeps_storage_exact():
+    api = _api()
+    st = MemState()
+    stored = {"client:device": {"tz": "UTC", "seen": T0, "source": "abc\ud800"}}
+    st.data.update(stored)
+    c = _test_client(api, st)
+    res = c.get("/client")
+    assert res.status_code == 200
+    body = res.content.decode("utf-8")
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    assert payload["device"]["source"] == "abc\\ud800"
+    assert payload["device"]["tz"] == "UTC"
+    assert "\ud800" not in body
+    assert st.data == stored  # escaping returns a copy; storage stays exact
+
+
+def test_backend_get_escapes_preloaded_nested_override_keys_and_values():
+    api = _api()
+    st = MemState()
+    c = _test_client(api, st)
+    stored = {
+        "client:device": {"tz": "UTC", "seen": 7, "source": "desktop"},
+        "client:override": {"tz": "UTC", "until": None, "label\udfff": ["x\udc00"]},
+    }
+    st.data.update(stored)
+    res = c.get("/client")
+    assert res.status_code == 200
+    body = res.content.decode("utf-8")
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    assert payload["device"] == stored["client:device"]
+    assert payload["override"] == {
+        "tz": "UTC", "until": None, "label\\udfff": ["x\\udc00"],
+    }
+    assert "\udfff" not in body and "\udc00" not in body
+    assert st.data == stored  # escaping returns a copy; storage stays exact
+
+
+@pytest.mark.parametrize("text", ["plain", "a\ud800b", "\udfff\ud800", "café 🐈"])
+def test_surrogate_escape_rule_parity_across_halves(text):
+    """The dashboard file is spec-loaded standalone, so pin its escape rule to tick's."""
+    api = _api()
+    assert api._escape_surrogates(text) == tick._escape_surrogates(text)
 
 
 def test_dashboard_manifest_declares_hidden_backend():

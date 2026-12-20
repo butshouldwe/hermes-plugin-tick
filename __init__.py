@@ -210,18 +210,30 @@ def _empty() -> Dict[str, Any]:
     return {"last": None, "obs": [], "items": [], "compacted": False}
 
 
-# Thread-lock pool, bounded by name count. Names are session keys, so an
-# unbounded dict would grow one lock per session a long-lived process ever saw.
-# Each entry is [lock, use count]; the count rises under the guard before the
-# acquire and falls after the release, and an entry may leave the pool only at
-# use count zero, so one name can never hold two live locks. The fcntl file
-# lock stays the cross-process authority.
+def _session_expired(record: Any, cutoff: float) -> bool:
+    """Only a known timestamp strictly before the cutoff permits deletion."""
+    touched = record.get("touched") if isinstance(record, dict) else None
+    try:
+        return _finite(touched) and touched < cutoff
+    except OverflowError:
+        return False  # JSON integers can exceed the float range used by math.isfinite.
+
+
+# Thread-lock pool, bounded by name count once idle. Names are session keys,
+# so an unbounded dict would grow one lock per session a long-lived process
+# ever saw. Each entry is [lock, use count]; the count rises under the guard
+# before the acquire and falls after the release or a failed one, and an entry
+# may leave the pool only at use count zero, so one name can never hold two
+# live locks. Eviction happens only on release and never touches a live name,
+# so the working bound is _THREAD_LOCKS_CAP plus in-flight names. The fcntl
+# file lock stays the cross-process authority.
 _THREAD_LOCKS: Dict[str, List[Any]] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS_CAP = 512
 # A hook gives up on a busy lock after this long and fails open, well inside the
 # host's 30 s hook limit. An unbounded wait once queued every hook in a profile.
 LOCK_WAIT_S = 5.0
+SHARED_STATE_QUOTA_BYTES = 10 * 1024 * 1024  # Hermes fe007ba1 plugins_state.py:150
 _STRIPES = 64  # lock files per profile; two sessions share one only by hash collision
 _MAX_ANCESTORS = 16  # ledgers one turn may read while catching up on inheritance
 
@@ -236,7 +248,14 @@ def _thread_lock_held(name: str, wait: float):
             _THREAD_LOCKS[name] = entry
         entry[1] += 1
     lock = entry[0]
-    if not (lock.acquire(timeout=wait) if wait > 0 else lock.acquire(blocking=False)):
+    try:
+        acquired = lock.acquire(timeout=wait) if wait > 0 else lock.acquire(blocking=False)
+    except BaseException:
+        # An interrupted wait (signal, KeyboardInterrupt) must not keep the
+        # reference it took; a leaked count pins the entry in the pool forever.
+        _thread_lock_dropped(name, entry)
+        raise
+    if not acquired:
         _thread_lock_dropped(name, entry)
         raise TimeoutError(f"tick: lock {name!r} busy for {wait:g}s")
     try:
@@ -259,6 +278,7 @@ def _bounded(name: str, lock_file: Optional[pathlib.Path], wait: Optional[float]
 
     Both waits end after ``wait`` seconds with ``TimeoutError``, so a slow holder
     makes callers fail open instead of queueing behind it.
+    Yields whether the cross-process lock was acquired.
     """
     wait = LOCK_WAIT_S if wait is None else wait
     deadline = time.monotonic() + wait
@@ -282,27 +302,67 @@ def _bounded(name: str, lock_file: Optional[pathlib.Path], wait: Optional[float]
                         if time.monotonic() >= deadline:
                             raise TimeoutError(f"tick: {lock_file.name} busy for {wait:g}s")
                         time.sleep(0.005)
-            yield
+            yield fh is not None  # a file handle reaches here only after flock succeeds
         finally:
             if fh is not None:
                 fh.close()  # closing releases the flock
 
 
-def _write_json(path: pathlib.Path, obj: Any, *, sync: bool = False) -> None:
+def _write_json(path: pathlib.Path, obj: Any, *, sync: bool = False,
+                indent: Optional[int] = None, quota_limit: Optional[int] = None,
+                follow_symlink: bool = False) -> None:
     """Atomic replace, mode 0600. Same JSON dialect as the host store (NaN allowed),
-    so every record 0.2.x stored can be written here."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    so every record 0.2.x stored can be written here.
+
+    The default call keeps the C1 streaming writer unchanged: one iterencode
+    pass, no document-sized string, the derived temp name beside the target,
+    mode 0600, and the file then directory fsync order on ``sync``. Shared-store
+    calls pass ``indent=2`` (host format) and may bound the exact bytes written.
+    """
+    path = pathlib.Path(path)
+    target = pathlib.Path(os.path.realpath(path)) if follow_symlink and path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    owner = None
+    if follow_symlink:
+        try:
+            st = path.stat()
+            owner = (st.st_uid, st.st_gid)
+        except OSError:
+            owner = None
+    tmp = target.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, ensure_ascii=False)
+        with os.fdopen(fd, "wb") as fh:
+            encoder = json.JSONEncoder(ensure_ascii=False, indent=indent)
+            written = 0
+            too_big = False
+            for chunk in encoder.iterencode(obj):
+                # A surrogate code point is never ASCII, so the regex search
+                # only runs for chunks that can hold one.
+                text = chunk if chunk.isascii() else _escape_surrogates(chunk)
+                payload = text.encode("utf-8")
+                written += len(payload)
+                if quota_limit is not None and written > quota_limit:
+                    too_big = True
+                if not too_big:
+                    fh.write(payload)
+            if too_big:
+                raise ValueError(
+                    f"tick: shared state quota exceeded: {written} bytes exceeds "
+                    f"the {quota_limit}-byte per-plugin quota"
+                )
             if sync:
                 fh.flush()
                 os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        os.replace(tmp, target)
+        if owner is not None:
+            with contextlib.suppress(OSError):
+                os.chown(target, owner[0], owner[1])
+        if follow_symlink:
+            with contextlib.suppress(OSError):
+                os.chmod(target, 0o600)
         if sync:
-            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(parent)
             finally:
@@ -310,6 +370,82 @@ def _write_json(path: pathlib.Path, obj: Any, *, sync: bool = False) -> None:
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
+
+
+def _write_shared_json(path: pathlib.Path, obj: Any, *, sync: bool = True) -> None:
+    """Whole-store shared-state write for Tick ledger paths in host format.
+
+    Matches the host's ``atomic_json_write`` output: ``indent=2``, raw UTF-8,
+    and only lone surrogates escaped. A symlinked ``state.json`` is written
+    through to its destination, preserving the link, owner and mode 0600.
+    A store within quota never grows past the quota: the byte count is taken
+    while streaming to the temp file and a refusal aborts before the rename.
+    A store already over quota keeps today's ledger-write behaviour.
+    """
+    path = pathlib.Path(path)
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        ceiling = SHARED_STATE_QUOTA_BYTES
+    else:
+        ceiling = SHARED_STATE_QUOTA_BYTES if size <= SHARED_STATE_QUOTA_BYTES else None
+    _write_json(path, obj, sync=sync, indent=2, quota_limit=ceiling, follow_symlink=True)
+
+
+def _set_state_key(state: Any, key: str, value: Any) -> None:
+    """Write one key of the host shared store without PluginState.set.
+
+    A real host state exposes its state.json path; the in-memory test adapter
+    without a path keeps using its own setter. The file path is written under
+    the host's sibling flock in the host JSON format, so a surrogate retained
+    elsewhere in the store never blocks a Tick time zone write.
+    """
+    path = getattr(state, "path", None)
+    if path is None:
+        state.set(key, value)
+        return
+    from .migration import write_shared_state
+
+    write_shared_state(pathlib.Path(path), key, value)
+
+
+def _load_unambiguous_json(fh: Any) -> Any:
+    """Reject loss anywhere in a document, even in keys we only write back."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("tick: duplicate JSON key")
+        return obj
+
+    def checked(token, value):
+        # Reject rounding, overflow and even harmless changes of spelling.
+        # The host's literal NaN and +/-Infinity use parse_constant instead.
+        if repr(value) != token:
+            raise ValueError("tick: JSON number would change on write")
+        return value
+
+    return json.load(fh, object_pairs_hook=unique,
+                     parse_int=lambda s: checked(s, int(s)),
+                     parse_float=lambda s: checked(s, float(s)))
+
+
+def _read_json_object(path: pathlib.Path) -> Optional[Dict[str, Any]]:
+    """Read an unambiguous object. Only an absent file returns None."""
+    try:
+        fh = path.open(encoding="utf-8-sig")
+    except FileNotFoundError:
+        # A dangling link still occupies the destination, and lstat itself can
+        # fail for reasons other than absence. Neither case authorizes a write.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        raise
+    with fh:
+        document = _load_unambiguous_json(fh)
+    if not isinstance(document, dict):
+        raise ValueError(f"tick: {path.name} root must be an object")
+    return document
 
 
 class SessionFiles:
@@ -337,30 +473,47 @@ class SessionFiles:
 
     @staticmethod
     def read(path: Any) -> Optional[Dict[str, Any]]:
-        """The file's ``{"key", "record"}`` document, or None only if it is absent.
+        """A session document or retirement tombstone, or None only if absent.
 
         An unreadable or malformed file raises, so the hook fails open and never
         saves an empty ledger over it.
         """
-        try:
-            with open(path, encoding="utf-8") as fh:
-                doc = json.load(fh)
-        except FileNotFoundError:
+        doc = _read_json_object(pathlib.Path(path))
+        if doc is None:
             return None
-        if isinstance(doc, dict) and isinstance(doc.get("key"), str) and isinstance(doc.get("record"), dict):
-            return doc
+        if isinstance(doc.get("key"), str):
+            if doc.keys() == {"key", "record"} and isinstance(doc["record"], dict):
+                return doc
+            if doc.get("retired") is True:
+                if doc.keys() == {"key", "retired"}:
+                    return doc
+                if (doc.keys() == {"key", "retired", "inherited"}
+                        and doc["inherited"] is True):
+                    return doc
         raise ValueError(f"tick: malformed session file {pathlib.Path(path).name}")
 
-    def get(self, key: str) -> Optional[Dict[str, Any]]:
+    def document(self, key: str) -> Optional[Dict[str, Any]]:
+        """Only an absent document permits importing a legacy record."""
         doc = self.read(self.path(key))
         if doc is not None and doc["key"] != key:
             # A swapped or collided file must never hand one session's record to
             # another; raise so callers fail open, exactly like a malformed file.
             raise ValueError(f"tick: session file key mismatch {self.path(key).name}")
-        return doc["record"] if doc else None
+        return doc
+
+    def get(self, key: str) -> Optional[Dict[str, Any]]:
+        doc = self.document(key)
+        return doc.get("record") if doc else None
 
     def set(self, key: str, record: Dict[str, Any]) -> None:
         _write_json(self.path(key), {"key": key, "record": record})
+
+    def retire(self, key: str, *, inherited: bool = False) -> None:
+        # Never unlink first: a failed replacement must leave the newer ledger.
+        doc: Dict[str, Any] = {"key": key, "retired": True}
+        if inherited:
+            doc["inherited"] = True
+        _write_json(self.path(key), doc)
 
     def delete(self, key: str) -> None:
         with contextlib.suppress(FileNotFoundError):
@@ -373,9 +526,10 @@ class Ledger:
     With a host ``ctx.state`` that has a ``data_dir`` (every real host), records
     live in ``SessionFiles`` and ``ctx.state`` keeps only the small client-zone
     keys. A state without ``data_dir`` keeps records in ``ctx.state`` itself.
-    ``update`` serializes load-modify-save per session: a thread lock for hooks
-    in one process, plus a striped ``fcntl`` lock file for other processes on
-    the same profile. Every wait is bounded by ``LOCK_WAIT_S``.
+    ``update`` uses a per-session thread lock and, for SessionFiles, a striped
+    ``fcntl`` lock across processes. File-backed fallback instead checks the
+    loaded record again under the shared writer lock before saving. Every lock
+    wait is bounded by ``LOCK_WAIT_S``.
     """
 
     def __init__(self, ctx: Any, cfg: Settings):
@@ -403,27 +557,69 @@ class Ledger:
 
     @contextlib.contextmanager
     def update(self, session_id: str):
-        """Load, yield for mutation, save; all under the session lock."""
-        with self._locked(_key(session_id)):
-            data = self.load(session_id)
+        """Save a mutation only if it still applies to the loaded session."""
+        key = _key(session_id)
+        with self._locked(key):
+            state = self.ctx.state
+            files = self.files
+            path = getattr(state, "path", None) if files is None else None
+            if path is None:
+                data = self.load(session_id)
+                yield data
+                self._prepare_save(data)
+                if files is not None:
+                    files.set(key, data)
+                else:
+                    _set_state_key(state, key, data)
+                return
+
+            from .migration import locked_store
+
+            path = pathlib.Path(path)
+            store = _read_json_object(path) or {}
+            expected = self._snapshot(store, key)
+            data = self._with_defaults(store.get(key))
+            del store
+            # Do not hold the host writer lock here: allocation and host state
+            # setters can take it themselves. The counter can reserve an id
+            # before a conflicting save refuses it; gaps are safe, reuse is not.
             yield data
-            self.save(session_id, data)
+            self._prepare_save(data)
+            with locked_store(path) as current:
+                if self._snapshot(current, key) != expected:
+                    raise TimeoutError("tick: shared ledger busy: session changed; retry")
+                current[key] = data
+                _write_shared_json(path, current, sync=True)
+
+    @staticmethod
+    def _snapshot(store: Dict[str, Any], key: str) -> Optional[str]:
+        # Absence is not null, and JSON preserves distinctions Python equality
+        # misses (bool/int, signed zero, and unchanged NaN across parses).
+        return json.dumps(store[key], sort_keys=True) if key in store else None
 
     def load(self, session_id: str) -> Dict[str, Any]:
         files = self.files
         key = _key(session_id)
         if files is None:
-            data = self.ctx.state.get(key)
+            data = self.migration.shared_record(key)
         else:
-            data = files.get(key)
-            if data is None and not self.migration.done(files):
+            doc = files.document(key)
+            data = doc.get("record") if doc else None
+            if doc is None and not self.migration.done(files):
                 data = self.migration.legacy_record(key)  # upgrade incomplete: carry the 0.2.x ledger
+            elif doc and data is None and doc.get("inherited"):
+                # Even a tool save before the first resumed turn must carry this bit.
+                data = {"inherited": True}
+        return self._with_defaults(data)
+
+    @staticmethod
+    def _with_defaults(data: Any) -> Dict[str, Any]:
         base = _empty()
         if isinstance(data, dict):
             base.update(data)
         return base
 
-    def save(self, session_id: str, data: Dict[str, Any]) -> None:
+    def _prepare_save(self, data: Dict[str, Any]) -> None:
         data["obs"] = data.get("obs", [])[-max(1, self.cfg.max_observations):]
         items = data.get("items", [])
         cap = max(1, self.cfg.max_items)
@@ -438,11 +634,6 @@ class Ledger:
             items = sorted(live + (done[-room:] if room else []), key=lambda i: i["id"])
         data["items"] = items
         data["touched"] = _now()
-        files = self.files
-        if files is not None:
-            files.set(_key(session_id), data)
-        else:
-            self.ctx.state.set(_key(session_id), data)
 
 
 def _present(path: pathlib.Path) -> bool:
@@ -535,6 +726,48 @@ def _redact(text: str) -> str:
     return text
 
 
+_SURROGATE_RE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
+
+
+def _escape_surrogates(text: str) -> str:
+    """Replace each lone surrogate with its visible ``\\uXXXX`` text.
+
+    Inside a JSON string literal that text is a valid escape, so stored records
+    reload to the identical Python value while disk bytes stay valid UTF-8.
+    """
+    if _SURROGATE_RE.search(text) is None:
+        return text
+    return _SURROGATE_RE.sub(lambda match: "\\u%04x" % ord(match.group(0)), text)
+
+
+def _has_surrogate_pair(text: str) -> bool:
+    """True when ``text`` holds a high half immediately followed by a low half.
+
+    JSON joins that shape into one character on reload, so a value built in
+    Python cannot round trip through storage. Only tool ingress refuses it.
+    """
+    return any(
+        0xD800 <= ord(a) <= 0xDBFF and 0xDC00 <= ord(b) <= 0xDFFF
+        for a, b in zip(text, text[1:])
+    )
+
+
+def _arguments_have_surrogate_pair(value: Any) -> bool:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _has_surrogate_pair(item):
+                return True
+        elif isinstance(item, dict):
+            for key, value_ in item.items():
+                stack.append(key)
+                stack.append(value_)
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return False
+
+
 def _untrusted(text: str) -> str:
     """Quote recorded bytes so they cannot forge structure in the prompt.
 
@@ -552,7 +785,7 @@ def _untrusted(text: str) -> str:
     cleaned = "".join(
         _BIDI_ESCAPES.get(ch, ch) for ch in raw
     )
-    return json.dumps(cleaned, ensure_ascii=False)
+    return _escape_surrogates(json.dumps(cleaned, ensure_ascii=False))
 
 
 def _bidi_escapes() -> Dict[str, str]:
@@ -652,6 +885,85 @@ def _dedup_obs(obs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return sorted(kept + metadata_only, key=lambda o: o["t"])
 
 
+def _finite_number(value: Any) -> bool:
+    """A non-bool int or float that a real clock can subtract or compare.
+
+    Huge ints whose float conversion overflows are refused: ``now - value``
+    raises for them, so a stored time must fit a finite float.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        point = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(point)
+
+
+def _usable_due(value: Any) -> bool:
+    """A check ``due``: absent/None, a finite number, or +Infinity.
+
+    +Infinity never satisfies ``due <= now`` and is never subtracted. -Infinity
+    and NaN are refused, and huge ints cannot be represented at a real clock.
+    """
+    if value is None:
+        return True
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        point = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(point) or point > 0.0
+
+
+def _entries_usable(state: Dict[str, Any]) -> bool:
+    """One pass over merged items and observations: the inherited-entry rule.
+
+    This is the single check for inheritance. It is what the readers need at a
+    real clock, and every shape a Tick writer produces passes it:
+
+    - every item: ``id`` is a positive non-bool int (``id_counter._valid_id``);
+      ``done`` is absent, None, bool or a finite non-bool number, and a truthy
+      ``done`` means closed, so the rest of a closed row is not checked;
+    - open item: ``kind`` is one of ``KINDS``, ``text`` is a str of any length,
+      ``t`` is a finite non-bool number;
+    - open check: ``due`` is absent, None, a finite non-bool number or
+      +Infinity (-Infinity and NaN are refused); other open kinds ignore it;
+    - observation: ``t`` is a finite non-bool number, ``tool`` is a str,
+      ``what`` is absent, None or a str; ``status`` is not checked.
+    """
+    from .id_counter import _valid_id
+
+    items = state.get("items")
+    obs = state.get("obs")
+    if not isinstance(items, list) or not isinstance(obs, list):
+        return False
+    for item in items:
+        if not isinstance(item, dict) or not _valid_id(item.get("id")):
+            return False
+        done = item.get("done")
+        if done is not None and not isinstance(done, bool) and not _finite_number(done):
+            return False
+        if done:
+            continue
+        if item.get("kind") not in KINDS or not isinstance(item.get("text"), str):
+            return False
+        if not _finite_number(item.get("t")):
+            return False
+        if item.get("kind") == "check" and not _usable_due(item.get("due")):
+            return False
+    for entry in obs:
+        if not isinstance(entry, dict) or not _finite_number(entry.get("t")):
+            return False
+        if not isinstance(entry.get("tool"), str):
+            return False
+        what = entry.get("what")
+        if what is not None and not isinstance(what, str):
+            return False
+    return True
+
+
 def _inherit(child: Dict[str, Any], parent: Dict[str, Any]) -> None:
     """Merge the parent ledger into a child that may already hold entries.
 
@@ -673,6 +985,14 @@ def _inherit(child: Dict[str, Any], parent: Dict[str, Any]) -> None:
 
 
 # --- the plugin -----------------------------------------------------------------
+
+
+class _ToolRefused(Exception):
+    """A tool call answered ok=false: the session ledger is left untouched."""
+
+    def __init__(self, result: Dict[str, Any]):
+        super().__init__(result.get("error", "refused"))
+        self.result = result
 
 
 class Tick:
@@ -713,8 +1033,19 @@ class Tick:
         if data["last"] is None and parent_session_id and not data.get("inherited"):
             data["inherited"] = True  # compaction rotated the session id: carry the ledger forward
             data["inherit_from"] = [parent_session_id]
+
+        def render(candidate: Dict[str, Any]) -> List[str]:
+            return self._turn_lines(candidate, model, conversation_history, now, tz, source, home)
+
         if data.get("inherit_from"):
-            self._inherit_ancestors(data)
+            self._inherit_ancestors(data, render)
+        text = _escape_surrogates("\n".join(render(data)))
+        data["last"] = now
+        data["compacted"] = False
+        return {"context": text} if text else None
+
+    def _turn_lines(self, data, model, conversation_history, now, tz, source, home) -> List[str]:
+        cfg = self.cfg
         last = data["last"] if data["last"] is not None else _history_last_ts(conversation_history)
         gap = (now - last) if last is not None else None
         stale = gap is not None and gap >= cfg.stale_after_minutes * 60
@@ -723,10 +1054,10 @@ class Tick:
         lines: List[str] = []
         if cfg.clock:
             head = f"{label} now {_stamp(now, tz, source, home)}"
-            if gap is None:
+            if last is None:
                 head += " | new session"
             else:
-                head += f" | last message {_ago(gap)} ago ({_when(last, now, tz)})"
+                head += f" | last message {_ago(now - last)} ago ({_when(last, now, tz)})"
             cutoff = self._cutoff(model)
             if cutoff:
                 head += (f" | {str(model).split('/')[-1]} training cutoff {cutoff}; "
@@ -737,15 +1068,12 @@ class Tick:
         elif stale:
             lines.append(f"{label} reconcile: stale gap ({_ago(gap)}). {cfg.recheck_hint}")
 
-        data["last"] = now
-        data["compacted"] = False
-        text = "\n".join(lines)
-        return {"context": text} if text else None
+        return lines
 
-    def _inherit_ancestors(self, data: Dict[str, Any]) -> None:
-        """Merge every ledger named in ``data["inherit_from"]`` that reads now.
+    def _inherit_ancestors(self, data: Dict[str, Any], render) -> None:
+        """Merge every ledger named in ``data["inherit_from"]`` that is usable now.
 
-        One that fails to read stays listed for a later turn, so the retry never
+        One that fails to read or merge stays listed for a later turn, so the retry never
         depends on the host passing ``parent_session_id`` again. A parent that
         still waits on its own ancestors hands them on, so a session that
         rotates while pending keeps its grandparent's obligations.
@@ -758,13 +1086,28 @@ class Tick:
             seen.add(pid)
             try:
                 parent = self.ledger.load(pid)
-            except Exception as exc:  # unreadable now, not absent
-                logger.debug("tick: ledger %s unreadable, inheritance deferred: %s", pid, exc)
+                ancestors = parent.get("inherit_from", [])
+                if (not isinstance(ancestors, list)
+                        or any(not isinstance(p, str) or not p for p in ancestors)
+                        or not isinstance(parent["items"], list)
+                        or not isinstance(parent["obs"], list)):
+                    raise ValueError("tick: invalid parent ledger collections")
+                staged = dict(data)  # _inherit replaces collections, never mutates their entries
+                if parent["last"] is not None or parent["items"] or parent["obs"]:
+                    _inherit(staged, parent)
+                    # One pass over the merged entries: anything the entry
+                    # rule rejects keeps the parent pending for a later retry.
+                    if not _entries_usable(staged):
+                        raise ValueError("tick: unusable inherited ledger entry")
+                    # A surrogate-bearing parent is usable: its rendered lines
+                    # encode once the boundary escapes each surrogate.
+                    _escape_surrogates("\n".join(render(staged))).encode("utf-8")
+            except Exception as exc:
+                logger.debug("tick: inheritance deferred: %s", exc)
                 left.append(pid)
                 continue
-            if parent["last"] is not None or parent["items"] or parent["obs"]:
-                _inherit(data, parent)
-            todo.extend(parent.get("inherit_from") or [])
+            data.update(staged)
+            todo.extend(ancestors)
         left.extend(p for p in todo if isinstance(p, str) and p and p not in seen)
         if left:
             data["inherit_from"] = left
@@ -848,7 +1191,7 @@ class Tick:
         if not zone:
             return self._zone_report(now)
         if zone.lower() in ("home", "clear", "reset"):
-            state.set(OVERRIDE_KEY, None)
+            _set_state_key(state, OVERRIDE_KEY, None)
             return self._zone_report(now)
         if _zone(zone) is None:
             return {"ok": False, "error": f"{zone!r} is not an IANA zone (example: America/Los_Angeles)"}
@@ -861,13 +1204,16 @@ class Tick:
                 return {"ok": False, "error": "days must be a finite number"}
             if not (_finite(d) and _finite(until)):
                 return {"ok": False, "error": "days must be a finite number"}
-        state.set(OVERRIDE_KEY, {"tz": zone, "set": now, "until": until})
+        _set_state_key(state, OVERRIDE_KEY, {"tz": zone, "set": now, "until": until})
         out = self._zone_report(now)
         out["until"] = until
         return out
 
     def command(self, raw: str = "") -> str:
         """/tz [Area/City [days] | home]"""
+        return _escape_surrogates(self._command(raw))
+
+    def _command(self, raw: str = "") -> str:
         if not (self.cfg.enabled and self.cfg.client_timezone):
             return "tick time zones are off (enabled or client_timezone is false)"
         try:
@@ -903,8 +1249,19 @@ class Tick:
                    gap: Optional[float], label: str) -> List[str]:
         cfg = self.cfg
         n = max(1, cfg.reconcile_lines)
-        due = [i for i in data["items"] if not i.get("done") and i["kind"] == "check"
-               and i.get("due") is not None and i["due"] <= now]
+        due = []
+        for i in data["items"]:
+            if i.get("done") or i["kind"] != "check":
+                continue
+            when = i.get("due")
+            if when is None:
+                continue
+            if isinstance(when, float) and math.isnan(when):
+                # NaN is neither before nor after now. Refuse it instead of
+                # treating the check as never due.
+                raise ValueError("tick: check due is not a number")
+            if when <= now:
+                due.append(i)
         out: List[str] = []
         if stale or compacted:
             why = ([f"stale gap ({_ago(gap)})"] if stale else []) + \
@@ -983,11 +1340,36 @@ class Tick:
         sid = str(kw.get("session_id") or kw.get("task_id") or "")
         if not (self.cfg.enabled and self.cfg.ledger):
             return json.dumps({"ok": False, "error": "tick is disabled (enabled or ledger is false)"})
+        if _arguments_have_surrogate_pair(args):
+            return json.dumps({"ok": False,
+                               "error": "tick: tool arguments cannot hold a high and a low "
+                                        "surrogate as separate code units"})
         try:
+            args = args or {}
+            # A time zone change never reads or writes the session record. It
+            # commits its override in one shared-store publication and bypasses
+            # the Ledger.update wrapper in both modes, so a later session-file
+            # save can never turn a committed override into ok=false.
+            if args.get("action") == "tz":
+                return json.dumps(self._tool(args, {}))
+            # A refused call must write nothing: leaving the update block by
+            # exception skips the save (and prune) in Ledger.update entirely.
             with self.ledger.update(sid) as data:
-                return json.dumps(self._tool(args or {}, data))
+                result = self._tool(args, data)
+                if not result.get("ok"):
+                    raise _ToolRefused(result)
+            return json.dumps(result)
+        except _ToolRefused as refused:
+            return json.dumps(refused.result)
         except Exception as exc:
             return json.dumps({"ok": False, "error": f"tick ledger unavailable: {exc}"})
+
+    def _open_item(self, data: Dict[str, Any], target: int) -> Optional[Dict[str, Any]]:
+        """The open item whose id is ``target``, or None. The done() id lookup."""
+        for item in data["items"]:
+            if item["id"] == target and not item.get("done"):
+                return item
+        return None
 
     def _tool(self, args: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
         """Mutates ``data`` in place; the caller saves it under the session lock."""
@@ -1005,10 +1387,10 @@ class Tick:
                 target = int(args.get("id"))
             except (TypeError, ValueError):
                 return {"ok": False, "error": "done needs the numeric id from add or list"}
-            for item in data["items"]:
-                if item["id"] == target and not item.get("done"):
-                    item["done"] = _now()
-                    return {"ok": True, "id": target}
+            item = self._open_item(data, target)
+            if item is not None:
+                item["done"] = _now()
+                return {"ok": True, "id": target}
             return {"ok": False, "error": f"no open item #{target}"}
         kind = args.get("kind")
         text = " ".join(str(args.get("text") or "").split())[:300]
@@ -1028,9 +1410,16 @@ class Tick:
         after = args.get("after_minutes")
         if kind == "check" and after not in (None, ""):
             try:
-                item["due"] = now + max(0.0, float(after)) * 60
-            except (TypeError, ValueError):
-                return {"ok": False, "error": "after_minutes must be a number"}
+                minutes = float(after)
+            except (TypeError, ValueError, OverflowError):
+                return {"ok": False, "error": "after_minutes must be a finite number"}
+            if not math.isfinite(minutes):
+                return {"ok": False, "error": "after_minutes must be a finite number"}
+            due = now + max(0.0, minutes) * 60
+            if not math.isfinite(due):
+                return {"ok": False,
+                        "error": "after_minutes is too large: the due time is not finite"}
+            item["due"] = due
         item["id"] = self.ledger.ids.allocate(data)
         data["items"].append(item)
         return {"ok": True, "id": item["id"]}
@@ -1051,30 +1440,37 @@ class Tick:
             path = getattr(state, "path", None)
             if path is None:
                 return
-            # One parse of the store, not one per key: state.get() re-reads the whole
-            # file, and this runs under the ledger lock inside pre_llm_call, so a
-            # per-key read is O(keys x file size) while every hook in the profile waits.
-            with open(path, encoding="utf-8") as fh:
-                snapshot = json.load(fh)
+            from .migration import locked_store
+
+            path = pathlib.Path(path)
+            snapshot = _read_json_object(path) or {}
             cutoff = _now() - self.cfg.session_ttl_days * 86400
-            for k, rec in snapshot.items():
-                if not k.startswith(("s:", "h:")) or not isinstance(rec, dict):
-                    continue
-                if rec.get("touched", _now()) >= cutoff:
-                    continue
-                try:  # re-read under the candidate's lock: a turn may have touched it
-                    with _bounded(k, None, wait=0):
-                        cur = state.get(k)
-                        if isinstance(cur, dict) and cur.get("touched", _now()) < cutoff:
-                            state.set(k, None)
-                except TimeoutError:
-                    continue  # in use now, so not idle; the next pass decides
+            # Keep the session-before-store lock order used on save. Take only
+            # idle candidates, then recheck and remove them in one strict write.
+            with contextlib.ExitStack() as locks:
+                candidates = []
+                for k, rec in snapshot.items():
+                    if not k.startswith(("s:", "h:")) or not _session_expired(rec, cutoff):
+                        continue
+                    try:
+                        locks.enter_context(_bounded(k, None, wait=0))
+                    except TimeoutError:
+                        continue
+                    candidates.append(k)
+                if candidates:
+                    with locked_store(path, wait=0) as store:
+                        expired = [k for k in candidates if _session_expired(store.get(k), cutoff)]
+                        if expired:
+                            for k in expired:
+                                del store[k]
+                            _write_shared_json(path, store, sync=True)
         except Exception as exc:
             logger.debug("tick gc skipped: %s", exc)
 
     def _gc_files(self, files: SessionFiles) -> None:
-        """Drop session files idle past the TTL: small reads, no shared rewrite.
+        """Drop session files idle past the TTL without rewriting shared state.
 
+        A clock-only profile without a migration marker may need one shared read.
         Each candidate is re-read under its own lock, so a session touched since
         the scan is kept. A busy lock or unreadable file is skipped, never waited
         on or deleted, so one pass cannot add up lock waits.
@@ -1084,22 +1480,35 @@ class Tick:
             entries = [e.path for e in os.scandir(files.dir) if e.name.endswith(".json")]
         except FileNotFoundError:
             return
+        retire = self.ledger.migration.needs_retirement(files)
+
+        def collectible(doc: Dict[str, Any]) -> bool:
+            if "record" not in doc:
+                return not retire
+            return _session_expired(doc["record"], cutoff)
+
         for path in entries:
             try:
                 doc = files.read(path)
             except Exception as exc:
                 logger.debug("tick gc kept unreadable %s: %s", path, exc)
                 continue
-            if doc is None or doc["record"].get("touched", _now()) >= cutoff:
+            if doc is None or not collectible(doc):
                 continue
             key = doc["key"]
             try:
                 with _bounded(key, files.lock_file(key), wait=0):
-                    cur = files.get(key)
-                    if cur is not None and cur.get("touched", _now()) < cutoff:
+                    cur = files.document(key)
+                    if cur is None or not collectible(cur):
+                        continue
+                    if retire:
+                        inherited = cur["record"].get("inherited") is True
+                        files.retire(key, inherited=inherited)
+                    else:
                         files.delete(key)
             except Exception as exc:
-                logger.debug("tick gc kept %s: %s", key, exc)
+                logger.debug("tick gc kept %s: %s", _escape_surrogates(str(key)),
+                             _escape_surrogates(str(exc)))
 
 
 TOOL_SCHEMA: Dict[str, Any] = {
@@ -1146,8 +1555,9 @@ def register(ctx: Any) -> None:
     ctx.register_hook("pre_llm_call", plugin.pre_llm_call)
     ctx.register_hook("post_tool_call", plugin.post_tool_call)
     ctx.register_hook("pre_auxiliary_call", plugin.pre_auxiliary_call)
-    # The instance already holds the settings (Tick.__init__); re-reading the
-    # store for the two end-of-register checks built Settings twice more.
+    # The instance already holds the settings (Tick.__init__); the two
+    # end-of-register checks used to build Settings twice more (five
+    # constructions per register became one).
     if plugin.cfg.enabled and plugin.cfg.ledger:
         ctx.register_tool(
             name=TOOL_NAME, toolset="tick", schema=TOOL_SCHEMA, handler=plugin.tool,

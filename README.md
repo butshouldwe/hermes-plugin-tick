@@ -75,17 +75,47 @@ refused with an error until one is closed or `max_items` rises. Disabling
 the plugin stops new recording but does **not** delete what is already
 stored; remove the profile's plugin state directory to purge it.
 
-Upgrading from 0.2.x copies each live session record out of `state.json` into
-`sessions/` on the first start. If a copy fails, the next start retries it.
-Until then, that session's first hook reads its old record from `state.json`.
+Upgrading from 0.2.x copies live session records from `state.json` into
+`sessions/` on the first start with the ledger enabled. A failed copy retries
+on the next such start. Until then, a hook or tool can load a missing session
+from `state.json`. If a newer session expires during the upgrade, tick keeps
+only its key, a retirement flag and, if set, the flag that says it already
+inherited its parent's work. This prevents a resumed child from reopening
+checks it closed. New activity replaces the retirement file. The file alone
+never authorizes deleting the old record from `state.json`.
 
-On POSIX, tick 0.3.1 compacts `state.json` once after migration. It removes
-session copies with a readable, matching session file and removes null
-tombstones outside `client:`. It keeps every client-zone key and any session
-record without a verified copy, including expired legacy records. The session
-TTL does not purge those retained legacy records. Stop old tick processes and
-back up the plugin data directory before upgrading. Returning to 0.2.x requires
-the backup because that version cannot read `sessions/`.
+Garbage collection removes leftover retirement files after migration. With
+`ledger: false`, tick skips migration. If there are no legacy session keys,
+it also removes leftover retirement files and deletes expired sessions normally.
+
+On POSIX, tick compacts `state.json` once after migration. It keeps every
+`client:` key and removes null tombstones outside `client:`. It removes a
+legacy session only if the session file contains exactly its key and a
+faithful copy of the entire record. A newer or empty session still wins
+reads, but any difference leaves the original in `state.json` for recovery.
+A missing, ambiguous or unreadable file cannot prove a copy. Retained
+records can outlive the session TTL. After migration, tick does not import
+them again, even if the session file disappears.
+
+Tick reads session documents and the legacy ledger as UTF-8 with or without a
+BOM. It refuses unreadable or malformed documents, duplicate members at any
+depth, and number spellings it cannot write back unchanged, such as `1.00`.
+An existing session or retirement marker still wins over legacy data. If no
+session file exists and migration is incomplete, first-write carry uses the
+same read rules as migration. A rejected read cannot create a session file.
+A parent that cannot be read or merged stays pending for another turn. Tick retries
+migration on the next ledger-enabled start after repair. A duplicate `next`
+in `ids.json` counts as a malformed counter.
+
+For adapters with a `state.json` path but no `data_dir`, Tick uses the host's
+POSIX writer lock for shared ledger saves, expiry and ID allocation. It
+validates the store under that lock before replacing it. This does not
+coordinate with writers that ignore the lock. Adapters with no path expose
+only `get` and `set`; Tick cannot inspect their backing bytes.
+
+Stop old tick processes and back up the plugin data directory before
+upgrading or repairing a file. Returning to 0.2.x requires the backup
+because that version cannot read `sessions/`.
 
 Reconcile output is untrusted input. Recorded text is JSON-quoted and labelled
 as untrusted so it cannot forge prompt structure, but it is still sent to

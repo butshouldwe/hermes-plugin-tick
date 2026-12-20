@@ -14,12 +14,12 @@ top-down with no cycle.
 """
 from __future__ import annotations
 
-import json
 import logging
 import pathlib
 from typing import Any, Dict, Optional, Tuple
 
-from . import _bounded, _now, _present, _write_json
+from . import _bounded, _now, _present, _read_json_object, _write_json, _write_shared_json
+from .migration import _read_store, locked_store
 
 logger = logging.getLogger(__name__)
 
@@ -36,14 +36,14 @@ def _read_ids(root: pathlib.Path) -> Tuple[bool, Optional[int]]:
     """(exists, next) for ``ids.json``; next is None when the file is malformed.
     An I/O error other than a missing file raises."""
     try:
-        text = (root / "ids.json").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return False, None
-    try:
-        doc = json.loads(text)
+        doc = _read_json_object(root / "ids.json")
+    except UnicodeDecodeError:
+        raise  # unreadable, not a parsed counter
     except ValueError:
         return True, None
-    nxt = doc.get("next") if isinstance(doc, dict) else None
+    if doc is None:
+        return False, None
+    nxt = doc.get("next")
     return True, (nxt if _valid_id(nxt) else None)
 
 
@@ -51,10 +51,14 @@ def _high_water(records: Any, counter: Any = None) -> int:
     """One above every item id in ``records`` and the old counter, if valid."""
     best = counter - 1 if _valid_id(counter) else 0
     for rec in records:
-        if isinstance(rec, dict):
-            for item in rec.get("items") or []:
-                if isinstance(item, dict) and _valid_id(item.get("id")):
-                    best = max(best, item["id"])
+        # Only JSON arrays hold items. Leave malformed fields for repair and
+        # keep scanning other sessions for higher ids.
+        items = rec.get("items") if isinstance(rec, dict) else None
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict) and _valid_id(item.get("id")):
+                best = max(best, item["id"])
     return best + 1
 
 
@@ -118,35 +122,40 @@ class IdCounter:
                 _write_json(files.root / "ids.json", {"next": nxt + 1})
                 _mark_seeded(files)  # also covers a counter an operator wrote by hand
                 return nxt
+        raw_path = getattr(state, "path", None)
+        if raw_path is not None:
+            path = pathlib.Path(raw_path)
+            with locked_store(path) as store:
+                seeded = store.get(SEEDED_KEY)
+                records = (v for k, v in store.items() if k.startswith(("s:", "h:")))
+                nxt = self._fallback_next(store.get(ID_KEY), seeded, own, records)
+                store[ID_KEY] = nxt + 1
+                if not seeded:
+                    store[SEEDED_KEY] = True
+                _write_shared_json(path, store, sync=True)
+                return nxt
+        # Pathless adapters have only get/set and cannot enumerate other records.
         with _bounded("tick:ids", None):
-            nxt = state.get(ID_KEY)
-            if nxt is None and not state.get(SEEDED_KEY):
-                if own > 1 or self._fallback_has_ids():
-                    raise ValueError("tick: ids:next is missing from a store that holds item "
-                                     "ids; refusing to allocate an id (set ids:next above them)")
-                nxt = 1  # this store's first id: no record holds an item id
-            if not _valid_id(nxt):
-                raise ValueError("tick: ids:next is missing or malformed; refusing to allocate an id")
-            nxt = max(nxt, own)
+            seeded = state.get(SEEDED_KEY)
+            nxt = self._fallback_next(state.get(ID_KEY), seeded, own, ())
             state.set(ID_KEY, nxt + 1)
-            if not state.get(SEEDED_KEY):
+            if not seeded:
                 state.set(SEEDED_KEY, True)
             return nxt
 
-    def _fallback_has_ids(self) -> bool:
-        """Whether a fallback store with a file already holds an item id. Records
-        written by tick before ``ids:seeded`` existed carry ids but no marker. A
-        store without a file cannot be listed (accepted risk: docs/design.md)."""
-        records = self._legacy_store()
-        return _high_water([v for k, v in records.items() if k.startswith(("s:", "h:"))]) > 1
+    @staticmethod
+    def _fallback_next(nxt: Any, seeded: Any, own: int, records: Any) -> int:
+        if nxt is None and not seeded:
+            if own > 1 or _high_water(records) > 1:
+                raise ValueError("tick: ids:next is missing from a store that holds item "
+                                 "ids; refusing to allocate an id (set ids:next above them)")
+            nxt = 1
+        if not _valid_id(nxt):
+            raise ValueError("tick: ids:next is missing or malformed; refusing to allocate an id")
+        return max(nxt, own)
 
     def _legacy_store(self) -> Dict[str, Any]:
         """The whole 0.2.x shared store, {} when absent. A read error raises."""
         path = getattr(self.ledger.ctx.state, "path", None)
-        if path is None or not pathlib.Path(path).exists():
-            return {}
-        with open(path, encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            raise ValueError("tick: shared store is not an object")
-        return data
+        # First add must not seed from a document that migration would reject.
+        return _read_store(pathlib.Path(path)) if path is not None else {}

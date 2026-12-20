@@ -615,25 +615,34 @@ def test_gc_drops_only_expired_session_records(env, tmp_path):
     assert "cfg:other" in left
 
 
-def test_gc_reads_the_store_once_not_once_per_key(env, tmp_path):
+def test_gc_reads_the_store_once_not_once_per_key(env, tmp_path, monkeypatch):
     # Before 0.2.3 gc called state.get() for every key, and each get re-parses the
     # file: on a store with thousands of sessions that was minutes of CPU under
     # the ledger lock, long enough to stall every hook in the process.
-    ctx, st = _gc_env(env, tmp_path, fresh=200, expired=3)
-    turn(ctx, sid="s:trigger")
-    assert st.gets <= 3 + 5  # the expired candidates, plus the turn's own reads
+    ctx, st = _gc_env(env, tmp_path, fresh=200, expired=50)
+    parses = []
+    parse = json.load
+
+    def count(fh, *args, **kwargs):
+        if str(fh.name) == str(st.path):
+            parses.append(fh.name)
+        return parse(fh, *args, **kwargs)
+
+    monkeypatch.setattr(json, "load", count)
+    ctx.hooks["pre_llm_call"].__self__._gc()
+    assert len(parses) + st.gets == 2  # GC's scan and locked batch
 
 
-def test_gc_keeps_a_candidate_touched_after_the_snapshot(env, tmp_path):
+def test_gc_keeps_a_candidate_touched_after_the_snapshot(env, tmp_path, monkeypatch):
     ctx, st = _gc_env(env, tmp_path, fresh=0, expired=1)
-    real_get = st.get
+    locked = tick._bounded
 
-    def get(key, default=None):
+    def touch_before_lock(key, *args, **kw):
         if key == "s:old0":  # a turn touched it between the snapshot and the recheck
             st.path.write_text(json.dumps({**st._all(), "s:old0": {"touched": T0}}))
-        return real_get(key, default)
+        return locked(key, *args, **kw)
 
-    st.get = get
+    monkeypatch.setattr(tick, "_bounded", touch_before_lock)
     turn(ctx, sid="s:trigger")
     assert "s:old0" in st._all()
 
@@ -677,6 +686,79 @@ def _ledger(ctx):
 
 def _rec(touched, **kw):
     return {"touched": touched, "last": kw.pop("last", touched), "obs": [], "items": [], **kw}
+
+
+def _ordered_gc_env(env, monkeypatch, tmp_path, backend, records):
+    """Scan in insertion order on both stores, independent of directory order."""
+    if backend == "legacy":
+        ctx, _ = env()
+        store = ctx.state = FileState(tmp_path / "state.json")
+        store.path.write_text(json.dumps(records))
+    else:
+        ctx, _ = _dir_ctx(monkeypatch, tmp_path)
+        store = _ledger(ctx).files
+        for key, record in records.items():
+            store.set(key, record)
+        order = {store.path(k).name: i for i, k in enumerate(records)}
+        scandir = os.scandir
+
+        def ordered_scan(path):
+            if path != store.dir:
+                return scandir(path)
+            with scandir(path) as entries:
+                return sorted(entries, key=lambda e: order.get(e.name, len(order)))
+
+        monkeypatch.setattr(tick.os, "scandir", ordered_scan)
+    return ctx, store
+
+
+@pytest.mark.parametrize("backend", ["files", "legacy"])
+@pytest.mark.parametrize("phase", ["scan", "recheck"])
+def test_gc_keeps_unknown_age_and_collects_later_expired(env, monkeypatch, tmp_path, backend, phase):
+    cutoff = T0 - 30 * 86400
+    kept = {
+        "s:false": {"touched": False},
+        "s:null": {"touched": None},
+        "s:true": {"touched": True},
+        "s:missing": {},
+        "s:string": {"touched": "0"},
+        "s:nan": {"touched": float("nan")},
+        "s:inf": {"touched": float("inf")},
+        "s:neg_inf": {"touched": float("-inf")},
+        "s:huge": {"touched": 10**400},
+        "s:neg_huge": {"touched": -(10**400)},
+        "s:boundary": {"touched": cutoff},
+        "s:fresh": {"touched": T0 - HOUR},
+        "s:future": {"touched": sys.float_info.max},
+    }
+    expired = {
+        "s:expired": {"touched": cutoff - 0.5},
+        "s:epoch": {"touched": 0},
+        "h:old": {"touched": -sys.float_info.max},
+    }
+    records = {**kept, **expired}
+    if phase == "recheck":
+        records.update({key: {"touched": cutoff - 1} for key in kept})
+    ctx, store = _ordered_gc_env(env, monkeypatch, tmp_path, backend, records)
+    real_bounded, locks = tick._bounded, []
+
+    def bounded(name, lock_file, wait=None):
+        if name in records:
+            locks.append((name, lock_file, wait))
+            if phase == "recheck" and name in kept:
+                # A writer replaces the expired record between scan and acquisition.
+                store.set(name, kept[name])
+        return real_bounded(name, lock_file, wait=wait)
+
+    monkeypatch.setattr(tick, "_bounded", bounded)
+    assert "[tick] now" in turn(ctx, sid="trigger")
+    for key, record in kept.items():
+        assert json.dumps(store.get(key)) == json.dumps(record), key  # NaN != NaN
+    for key in expired:
+        assert store.get(key) is None, key
+    candidates = records if phase == "recheck" else expired
+    assert locks == [(key, store.lock_file(key) if backend == "files" else None, 0)
+                     for key in candidates]
 
 
 def test_hooks_do_not_parse_or_rewrite_the_shared_store(monkeypatch, tmp_path):
@@ -803,27 +885,31 @@ def test_an_unreadable_session_file_fails_open_and_is_left_alone(monkeypatch, tm
     assert path.read_bytes() == before
 
 
-def test_fallback_gc_never_loses_a_write_made_during_its_recheck(env, tmp_path):
+def test_fallback_gc_never_loses_a_write_made_during_its_recheck(env, tmp_path, monkeypatch):
+    from tick_under_test import migration
+
     ctx, clock = env({"session_ttl_days": 30})
     st = ctx.state = FileState(tmp_path / "state.json")  # a store path, no data_dir
     call_tool(ctx, sid="busy", action="add", kind="open", text="mine")
     clock.t += 31 * 86400  # idle past the TTL: a gc candidate
-    real_get, main, workers = st.get, threading.current_thread(), []
+    real_read, main, workers = migration._read_store, threading.current_thread(), []
 
-    def get(key, default=None):
-        stale = real_get(key, default)
-        if key == "s:busy" and threading.current_thread() is main and not workers:
-            # gc has re-read the candidate; an add for that session runs now
+    def read(path):
+        snapshot = real_read(path)
+        if path == st.path and "s:trigger" in snapshot and threading.current_thread() is main:
+            # Under GC's candidate lock, an add for the same session must wait.
             w = threading.Thread(target=call_tool, args=(ctx,),
                                  kwargs=dict(sid="busy", action="add", kind="open", text="new"))
             workers.append(w)
             w.start()
             w.join(0.5)
-        return stale
+        return snapshot
 
-    st.get = get
+    monkeypatch.setattr(migration, "_read_store", read)
     turn(ctx, sid="trigger")
+    assert len(workers) == 1
     workers[0].join(10)
+    assert not workers[0].is_alive()
     rec = st._all().get("s:busy")
     assert rec is not None and "new" in [i["text"] for i in rec["items"]]
 
@@ -951,6 +1037,33 @@ def test_register_builds_settings_once(monkeypatch):
     assert len(seen) == 1
 
 
+def test_an_interrupted_acquire_drops_the_pool_reference(monkeypatch):
+    monkeypatch.setattr(tick, "_THREAD_LOCKS_CAP", 0, raising=False)  # any leak would survive eviction
+    tick._THREAD_LOCKS.clear()
+
+    class Interrupted(BaseException):
+        pass
+
+    class ExplodingLock:
+        def acquire(self, *args, **kwargs):
+            raise Interrupted
+
+        def release(self):
+            raise AssertionError("release must not run after a failed acquire")
+
+    try:
+        entry = [ExplodingLock(), 0]
+        with tick._THREAD_LOCKS_GUARD:
+            tick._THREAD_LOCKS["tick:test:boom"] = entry
+        with pytest.raises(Interrupted):
+            with tick._bounded("tick:test:boom", None, wait=1):
+                pass
+        assert entry[1] == 0
+        assert "tick:test:boom" not in tick._THREAD_LOCKS
+    finally:
+        tick._THREAD_LOCKS.clear()
+
+
 def test_thread_lock_pool_stays_bounded(monkeypatch):
     monkeypatch.setattr(tick, "_THREAD_LOCKS_CAP", 32, raising=False)
     tick._THREAD_LOCKS.clear()
@@ -968,18 +1081,24 @@ def test_thread_lock_pool_eviction_never_breaks_exclusion(monkeypatch):
     tick._THREAD_LOCKS.clear()
     depth = [0]
     overlaps = []
+    completed = [0]
+    failures = []
     n = 6
     barrier = threading.Barrier(n)
 
     def worker():
-        barrier.wait()
-        for _ in range(200):
-            with tick._bounded("tick:test:hot", None, wait=30):
-                depth[0] += 1
-                if depth[0] != 1:
-                    overlaps.append(depth[0])
-                time.sleep(0.001)  # widen the window so a second entry cannot hide
-                depth[0] -= 1
+        try:
+            barrier.wait()
+            for _ in range(200):
+                with tick._bounded("tick:test:hot", None, wait=30):
+                    depth[0] += 1
+                    if depth[0] != 1:
+                        overlaps.append(depth[0])
+                    time.sleep(0.001)  # widen the window so a second entry cannot hide
+                    depth[0] -= 1
+                completed[0] += 1
+        except BaseException as exc:  # a dead worker must fail the test, not hide
+            failures.append(exc)
 
     threads = [threading.Thread(target=worker) for _ in range(n)]
     for thread in threads:
@@ -987,6 +1106,8 @@ def test_thread_lock_pool_eviction_never_breaks_exclusion(monkeypatch):
     for thread in threads:
         thread.join(60)
     try:
+        assert failures == []
+        assert completed[0] == n * 200
         assert overlaps == []
     finally:
         tick._THREAD_LOCKS.clear()

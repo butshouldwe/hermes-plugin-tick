@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from test_tick import call_tool, env, tick, turn
 
 
@@ -102,3 +104,19 @@ def test_closed_history_is_evicted_before_unresolved_items(env):
     live = [i["text"] for i in call_tool(ctx, action="list")["items"]]
     assert "newest" in live, live
     assert "item 2" in live, f"the remaining unresolved item was evicted: {live}"
+
+
+@pytest.mark.parametrize("after", [1e307, float("inf"), float("nan"), "-inf"],
+                         ids=["overflow-1e307", "posinf", "nan", "neg-inf-str"])
+def test_add_refuses_after_minutes_with_non_finite_due(env, after):
+    """An add whose computed due is not finite is refused and saves nothing."""
+    ctx, _ = env()
+    turn(ctx)
+    assert call_tool(ctx, action="add", kind="open", text="kept")["ok"]
+    before = call_tool(ctx, action="list")["items"]
+    result = call_tool(ctx, action="add", kind="check", text="never", after_minutes=after)
+    assert result["ok"] is False, result
+    assert "after_minutes" in result["error"]
+    assert call_tool(ctx, action="list")["items"] == before
+    follow = call_tool(ctx, action="add", kind="open", text="after refusal")
+    assert follow == {"ok": True, "id": 2}, "a refused add consumed an item id"

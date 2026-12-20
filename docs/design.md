@@ -47,8 +47,10 @@ default.
   own lock before deleting it.
 - A session file whose embedded key is not the requested one raises; it is
   never read as another session's record.
-- The thread-lock pool holds at most `_THREAD_LOCKS_CAP` names; one entry can
-  leave it only at use count zero, so a name never holds two live locks.
+- The thread-lock pool keeps at most `_THREAD_LOCKS_CAP` idle names; insertion
+  never evicts, a live name is never removed, and one entry can leave the pool
+  only at use count zero, so a name never holds two live locks (the working
+  bound is the cap plus in-flight names).
 - The compaction read of the legacy store takes exactly the sibling lock the
   host's `PluginState` writers take (`state_lock_path`); the suite cross-checks
   it against `hermes_cli` when importable.
