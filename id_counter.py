@@ -18,7 +18,8 @@ import logging
 import pathlib
 from typing import Any, Dict, Optional, Tuple
 
-from . import _bounded, _now, _present, _read_json_object, _write_json, _write_shared_json
+from . import (_bounded, _now, _present, _read_json_object, _write_json,
+               _write_shared_json)
 from .migration import _read_store, locked_store
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,8 @@ class IdCounter:
                 store[ID_KEY] = nxt + 1
                 if not seeded:
                     store[SEEDED_KEY] = True
+                # A counter directory-sync failure propagates: the add fails
+                # before the ledger save, and the spent id is a safe gap.
                 _write_shared_json(path, store, sync=True)
                 return nxt
         # Pathless adapters have only get/set and cannot enumerate other records.

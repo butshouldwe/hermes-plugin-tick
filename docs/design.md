@@ -58,6 +58,9 @@ default.
   read stays listed and a later turn retries it, without the host repeating
   `parent_session_id`. A parent still waiting on its own ancestors hands them
   on, so rotating while pending keeps the grandparent's obligations.
+- Inheritance matches item ids only as valid positive non-bool ints
+  (`id_counter._valid_id`). An alias id (`true`, `1.0`) is not a match; it
+  reaches the entry rule, which refuses it and keeps the parent pending.
 - A rotated session keeps both parent and pre-first-turn child entries;
   inheritance runs once.
 - An id returned by `add` always names the same item, across sessions and

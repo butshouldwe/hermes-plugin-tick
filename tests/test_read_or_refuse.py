@@ -736,7 +736,7 @@ def test_string_item_id_leaves_parent_pending_until_repaired(env, tmp_path, stor
 @pytest.mark.parametrize("store_kind", ["files", "fallback"])
 @pytest.mark.parametrize("sid", ["worker", "worker/raw"], ids=["s", "h"])
 def test_refused_tool_call_writes_nothing(env, tmp_path, store_kind, sid):
-    """Any tool call that answers ok=false writes no bytes and prunes nothing."""
+    """Any refused tool call writes no bytes and prunes nothing."""
     ctx, _ = env({"max_items": 3})
     state = ctx.state = (DirState(tmp_path) if store_kind == "files"
                          else FileState(tmp_path / "state.json"))
@@ -894,3 +894,109 @@ def test_clock_only_inheritance_refuses_infinite_due_and_inherits_repaired_check
     assert after["items"] == [repaired]
     assert "inherit_from" not in after
     assert repaired["text"] in out
+
+
+# Bool/float id aliases (t_5740ffd7). Python makes True == 1 == 1.0, so the
+# merge must match valid positive non-bool int ids only. An alias row reaches
+# the entry rule, which refuses it and keeps the parent pending.
+
+def _put_child(ctx, record):
+    ledger = _ledger(ctx)
+    if ledger.files is not None:
+        ledger.files.set("s:child", record)
+    else:
+        ctx.state.set("s:child", record)
+
+
+def _read_parent(ctx, sid):
+    ledger = _ledger(ctx)
+    key = tick._key(sid)
+    if ledger.files is not None:
+        return ledger.files.get(key)
+    return ctx.state.get(key)
+
+
+@pytest.mark.parametrize("alias", [True, 1.0], ids=["true", "float"])
+@pytest.mark.parametrize("store_kind", ["files", "fallback"])
+@pytest.mark.parametrize("sid", ["parent", "parent/raw"], ids=["s", "h"])
+def test_alias_parent_id_keeps_the_parent_pending(env, tmp_path, alias, store_kind, sid):
+    """An aliased parent id is not a match and never dropped before the rule."""
+    ctx, _ = env()
+    put, child = _parent_io(ctx, tmp_path, store_kind, sid)
+    alias_row = _item_row(id=alias, text="aliased parent work")
+    other = _item_row(id=2, text="parent two")
+    parent_before = _rec(T0, items=[alias_row, other])
+    put(parent_before)
+    _put_child(ctx, _rec(T0, inherited=True, inherit_from=[sid], items=[dict(_ITEM)]))
+
+    turn(ctx, sid="child")
+
+    after = child()
+    assert after is not None
+    assert after.get("inherit_from") == [sid], (
+        f"parent with id {alias!r} was certified and cleared"
+    )
+    assert after["items"] == [dict(_ITEM)], "a parent with an alias id must not partially inherit"
+    assert _json_equal(_read_parent(ctx, sid), parent_before), "the parent record changed"
+
+
+@pytest.mark.parametrize("store_kind", ["files", "fallback"])
+def test_valid_int_parent_id_is_inherited(env, tmp_path, store_kind):
+    """Control: a valid positive int id is still matched and inherited."""
+    ctx, _ = env()
+    put, child = _parent_io(ctx, tmp_path, store_kind, "parent")
+    other = _item_row(id=2, text="parent two")
+    put(_rec(T0, items=[other]))
+    _put_child(ctx, _rec(T0, inherited=True, inherit_from=["parent"], items=[dict(_ITEM)]))
+
+    turn(ctx, sid="child")
+
+    after = child()
+    assert after is not None and "inherit_from" not in after
+    assert after["items"] == [dict(_ITEM), other]
+
+
+@pytest.mark.parametrize("store_kind", ["files", "fallback"])
+def test_valid_int_same_id_is_still_deduplicated(env, tmp_path, store_kind):
+    """Control: an equal valid int id is the same item and is dropped once."""
+    ctx, _ = env()
+    put, child = _parent_io(ctx, tmp_path, store_kind, "parent")
+    put(_rec(T0, items=[dict(_ITEM)]))
+    _put_child(ctx, _rec(T0, inherited=True, inherit_from=["parent"], items=[dict(_ITEM)]))
+
+    turn(ctx, sid="child")
+
+    after = child()
+    assert after is not None and "inherit_from" not in after
+    assert after["items"] == [dict(_ITEM)]
+
+
+@pytest.mark.parametrize("child_id,parent_id", [
+    (1, True), (1, 1.0), (1.0, 1), (True, 1),
+], ids=["parent-true", "parent-float", "child-float", "child-true"])
+def test_alias_id_reaches_the_entry_rule_from_the_merge(env, child_id, parent_id):
+    """The merge keeps both rows so _entries_usable is what refuses them."""
+    env()
+    child = {"items": [_item_row(id=child_id, text="child work")], "obs": []}
+    parent = {"items": [_item_row(id=parent_id, text="parent work")], "obs": []}
+    tick._inherit(child, parent)
+    assert len(child["items"]) == 2, (
+        f"the merge dropped a row for ids {child_id!r} and {parent_id!r} before the entry rule"
+    )
+    assert not tick._entries_usable(child)
+
+
+@pytest.mark.parametrize("store_kind", ["files", "fallback"])
+def test_child_alias_id_keeps_the_parent_pending(env, tmp_path, store_kind):
+    """A valid parent id is not matched against an aliased child id."""
+    ctx, _ = env()
+    put, child = _parent_io(ctx, tmp_path, store_kind, "parent")
+    put(_rec(T0, items=[dict(_ITEM)]))
+    child_row = _item_row(id=1.0, text="child float work")
+    _put_child(ctx, _rec(T0, inherited=True, inherit_from=["parent"], items=[child_row]))
+
+    turn(ctx, sid="child")
+
+    after = child()
+    assert after is not None and after.get("inherit_from") == ["parent"]
+    assert after["items"] == [child_row]

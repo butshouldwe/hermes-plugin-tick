@@ -305,7 +305,21 @@ def _bounded(name: str, lock_file: Optional[pathlib.Path], wait: Optional[float]
             yield fh is not None  # a file handle reaches here only after flock succeeds
         finally:
             if fh is not None:
-                fh.close()  # closing releases the flock
+                try:
+                    fh.close()  # closing releases the flock
+                except OSError:
+                    # A lock-release error must never replace a result or an
+                    # exception already in flight, and logging or any other
+                    # call here could itself raise. Nothing here may raise.
+                    pass
+
+
+class _UnsyncedPublication(OSError):
+    """The rename into place succeeded, but syncing the parent directory failed.
+
+    The new file is visible to every later read; only its survival across a
+    crash is uncertain. Callers must not report this as a failed save.
+    """
 
 
 def _write_json(path: pathlib.Path, obj: Any, *, sync: bool = False,
@@ -330,6 +344,7 @@ def _write_json(path: pathlib.Path, obj: Any, *, sync: bool = False,
         except OSError:
             owner = None
     tmp = target.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    replaced = False
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as fh:
@@ -355,6 +370,7 @@ def _write_json(path: pathlib.Path, obj: Any, *, sync: bool = False,
                 fh.flush()
                 os.fsync(fh.fileno())
         os.replace(tmp, target)
+        replaced = True
         if owner is not None:
             with contextlib.suppress(OSError):
                 os.chown(target, owner[0], owner[1])
@@ -362,14 +378,22 @@ def _write_json(path: pathlib.Path, obj: Any, *, sync: bool = False,
             with contextlib.suppress(OSError):
                 os.chmod(target, 0o600)
         if sync:
-            parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                os.fsync(parent)
-            finally:
-                os.close(parent)
+                parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+            except OSError as exc:
+                raise _UnsyncedPublication(
+                    f"tick: ledger saved, but the directory sync failed: {exc}"
+                ) from exc
     finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
+        # After a successful replace the staging path is gone; a cleanup error
+        # must never replace the result or an error already in flight.
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
 
 
 def _write_shared_json(path: pathlib.Path, obj: Any, *, sync: bool = True) -> None:
@@ -968,12 +992,19 @@ def _inherit(child: Dict[str, Any], parent: Dict[str, Any]) -> None:
     """Merge the parent ledger into a child that may already hold entries.
 
     Item ids come from one profile-wide counter, so parent and child ids never
-    collide and no id the agent has already seen is ever renumbered.
+    collide and no id the agent has already seen is ever renumbered. Only
+    valid positive non-bool int ids are the same item: an alias id (``true``,
+    ``1.0``) is kept for ``_entries_usable`` to refuse.
     Observations keep every event that cannot be shown to be a repeat. See
     _dedup_obs.
     """
-    seen = {i["id"] for i in child.get("items", [])}
-    inherited = [i for i in parent.get("items", []) if i["id"] not in seen]
+    from .id_counter import _valid_id
+
+    seen = {i["id"] for i in child.get("items", [])
+            if isinstance(i, dict) and _valid_id(i.get("id"))}
+    inherited = [i for i in parent.get("items", [])
+                 if not (isinstance(i, dict) and _valid_id(i.get("id"))
+                         and i["id"] in seen)]
     child["items"] = sorted(inherited + list(child.get("items", [])), key=lambda i: i["id"])
     combined: List[Dict[str, Any]] = []
     for o in list(parent.get("obs", [])) + list(child.get("obs", [])):
@@ -993,6 +1024,12 @@ class _ToolRefused(Exception):
     def __init__(self, result: Dict[str, Any]):
         super().__init__(result.get("error", "refused"))
         self.result = result
+
+
+_DURABILITY_WARNING = (
+    "tick: ledger saved, but the directory sync failed; "
+    "the latest write may not survive a crash"
+)
 
 
 class Tick:
@@ -1344,6 +1381,7 @@ class Tick:
             return json.dumps({"ok": False,
                                "error": "tick: tool arguments cannot hold a high and a low "
                                         "surrogate as separate code units"})
+        result: Optional[Dict[str, Any]] = None
         try:
             args = args or {}
             # A time zone change never reads or writes the session record. It
@@ -1361,6 +1399,15 @@ class Tick:
             return json.dumps(result)
         except _ToolRefused as refused:
             return json.dumps(refused.result)
+        except _UnsyncedPublication as unsynced:
+            # The save renamed its file into place: the change is on disk and
+            # must not look like a failure the agent should retry. Only a call
+            # that produced an ok result can report the durability warning.
+            if result is None:
+                return json.dumps({"ok": False, "error": f"tick ledger unavailable: {unsynced}"})
+            warned = dict(result)
+            warned["durability_warning"] = _DURABILITY_WARNING
+            return json.dumps(warned)
         except Exception as exc:
             return json.dumps({"ok": False, "error": f"tick ledger unavailable: {exc}"})
 
