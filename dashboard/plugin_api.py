@@ -61,7 +61,7 @@ def _read_json_object(path: pathlib.Path) -> Any:
     return document
 
 
-def _read_store(path: pathlib.Path) -> Dict[str, Any]:
+def _read_store(path: pathlib.Path) -> dict[str, Any]:
     return _read_json_object(path) or {}
 
 
@@ -194,7 +194,7 @@ def _escape_surrogates(text: str) -> str:
     """Replace each surrogate code point with its visible ``\\uXXXX`` text."""
     if _SURROGATE_RE.search(text) is None:
         return text
-    return _SURROGATE_RE.sub(lambda match: "\\u%04x" % ord(match.group(0)), text)
+    return _SURROGATE_RE.sub(lambda match: f"\\u{ord(match.group(0)):04x}", text)
 
 
 def _escape_tree(value: Any) -> Any:
@@ -242,7 +242,7 @@ def _valid_zone(name: Any) -> bool:
         return False
 
 
-def record_device_zone(state: Any, body: Any, now: float) -> Dict[str, Any]:
+def record_device_zone(state: Any, body: Any, now: float) -> dict[str, Any]:
     """Validate and store one device report. Never writes on bad input."""
     if not isinstance(body, dict) or not _valid_zone(body.get("timezone")):
         return {"ok": False, "error": "timezone must be an IANA zone such as America/New_York"}
@@ -268,7 +268,7 @@ def _state() -> Any:
 
 
 @router.post("/client")
-async def post_client(body: Dict[str, Any]) -> Dict[str, Any]:
+async def post_client(body: dict[str, Any]) -> dict[str, Any]:
     try:
         out = record_device_zone(_state(), body, time.time())
     except TimeoutError as exc:
@@ -282,7 +282,7 @@ async def post_client(body: Dict[str, Any]) -> Dict[str, Any]:
 
 
 @router.get("/client")
-async def get_client() -> Dict[str, Any]:
+async def get_client() -> dict[str, Any]:
     st = _state()
     return _escape_tree({
         "ok": True,

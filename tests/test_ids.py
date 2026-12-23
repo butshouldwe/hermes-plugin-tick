@@ -11,20 +11,17 @@ import os
 import threading
 
 import pytest
-
 from test_tick import (
-    FileState,
     HOUR,
     T0,
+    FileState,
     _dir_ctx,
     _ledger,
     _rec,
     call_tool,
-    env,
     tick,
     turn,
 )
-
 
 # unique across sessions and threads
 
@@ -124,7 +121,7 @@ def test_a_malformed_legacy_counter_refuses_adds_until_set(monkeypatch, tmp_path
 @pytest.mark.parametrize("damage", ["delete", "malform"])
 @pytest.mark.parametrize("retention", ["gc", "prune"])
 def test_a_counter_lost_after_retention_never_reuses_an_id(monkeypatch, tmp_path, damage, retention):
-    ctx, clock = _dir_ctx(monkeypatch, tmp_path)
+    ctx, _clock = _dir_ctx(monkeypatch, tmp_path)
     files = _ledger(ctx).files
     if retention == "gc":  # the record holding the top id is gone
         call_tool(ctx, sid="old", action="add", kind="open", text="o")
@@ -179,7 +176,7 @@ def _half_migrated(monkeypatch, tmp_path):
         return real_set(self, key, record)
 
     monkeypatch.setattr(tick.SessionFiles, "set", refuse_stuck)
-    ctx, clock = _dir_ctx(monkeypatch, tmp_path, legacy)
+    ctx, _clock = _dir_ctx(monkeypatch, tmp_path, legacy)
     assert not _ledger(ctx).migration.done(_ledger(ctx).files)
     return ctx, legacy
 
@@ -195,7 +192,7 @@ def test_a_lost_counter_is_not_reseeded_while_migration_is_incomplete(monkeypatc
 
 
 def test_a_restart_does_not_reseed_a_lost_counter(monkeypatch, tmp_path):
-    ctx, legacy = _half_migrated(monkeypatch, tmp_path)
+    ctx, _legacy = _half_migrated(monkeypatch, tmp_path)
     assert call_tool(ctx, sid="a", action="add", kind="open", text="a")["id"] == 5
     ids = _ledger(ctx).files.root / "ids.json"
     ids.unlink()
@@ -236,7 +233,7 @@ def test_an_unreadable_seed_mark_refuses(monkeypatch, tmp_path):
 
 
 def _fallback_file(env, tmp_path, data):
-    ctx, clock = env()
+    ctx, _clock = env()
     st = ctx.state = FileState(tmp_path / "state.json")  # a store path, no data_dir
     st.path.write_text(json.dumps(data))
     return ctx

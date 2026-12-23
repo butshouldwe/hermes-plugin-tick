@@ -200,7 +200,7 @@ def test_newline_injection_does_not_survive_replay(env):
 
 
 def test_ledger_items_still_recorded(env):
-    ctx = env()
+    ctx = env({"ledger": True})
     handler = ctx.tools["tick"][2]
     r = json.loads(handler({"action": "add", "kind": "open", "text": "hello"}, session_id="s1"))
     assert r.get("ok") is True
@@ -268,19 +268,6 @@ def test_metadata_only_respects_the_per_session_bound(env):
     assert len(obs) <= 5, len(obs)
 
 
-def test_metadata_only_dedup_survives_inheritance_merge(env):
-    """F1: the parent/child merge carried the same absent-field identity bug."""
-    env()  # fixture proves the module under test is importable
-    parent = {"obs": [{"t": 1, "tool": "terminal", "status": "error"},
-                      {"t": 2, "tool": "terminal", "status": "error"}],
-              "items": [], "compacted": False, "last": 2}
-    child = {"obs": [{"t": 3, "tool": "terminal", "status": "error"}],
-             "items": [], "compacted": False, "last": 3}
-    tick._inherit(child, parent)
-    assert len(child["obs"]) == 3, child["obs"]
-    assert len({o["t"] for o in child["obs"]}) == 3, "no event may be lost"
-
-
 def test_detail_mode_identity_still_keys_on_the_summary(env):
     """With a summary present, dedup must still use it, not the outcome."""
     ctx = env({"observation_details": True})
@@ -319,7 +306,7 @@ def test_untrusted_escapes_line_separators(env):
 
 def test_ledger_item_replay_escapes_bidi_in_injected_context(env):
     """F2 complete path: the escape must survive into what pre_llm_call emits."""
-    ctx = env()
+    ctx = env({"ledger": True})
     handler = ctx.tools["tick"][2]
     handler({"action": "add", "kind": "open",
              "text": "benign\u202edesigned"}, session_id="s1")
@@ -390,18 +377,6 @@ def test_setting_transition_keeps_new_metadata_captures(env):
     assert len(obs) == 3, obs
 
 
-def test_mixed_records_survive_inheritance(env):
-    """F1 applies to the merge too, not only to capture."""
-    env()
-    parent = {"obs": [{"t": 1, "tool": "terminal", "what": "git log", "status": "ok"},
-                      {"t": 2, "tool": "web_search", "status": "error"}],
-              "items": [], "compacted": False, "last": 2}
-    child = {"obs": [{"t": 3, "tool": "terminal", "status": "ok"}],
-             "items": [], "compacted": False, "last": 3}
-    tick._inherit(child, parent)
-    assert len(child["obs"]) == 3, child["obs"]
-
-
 def test_bound_keeps_the_newest_events_not_the_first_ones(env):
     """F2: capture a, b, a, c at max_observations=2; a was refreshed, so it stays."""
     ctx = env({"observation_details": True, "max_observations": 2})
@@ -411,19 +386,6 @@ def test_bound_keeps_the_newest_events_not_the_first_ones(env):
     kept = sorted(o["what"] for o in obs)
     assert kept == ["a", "c"], obs
     assert [o["t"] for o in obs] == sorted(o["t"] for o in obs), "stored ascending"
-
-
-def test_inheritance_keeps_the_newer_parent_result(env):
-    """F2: parent t=20/error must beat child t=10/ok for the same call."""
-    env()
-    parent = {"obs": [{"t": 20, "tool": "terminal", "what": "x", "status": "error"}],
-              "items": [], "compacted": False, "last": 20}
-    child = {"obs": [{"t": 10, "tool": "terminal", "what": "x", "status": "ok"}],
-             "items": [], "compacted": False, "last": 10}
-    tick._inherit(child, parent)
-    assert len(child["obs"]) == 1, child["obs"]
-    assert child["obs"][0]["t"] == 20
-    assert child["obs"][0]["status"] == "error"
 
 
 def test_dedup_output_is_always_sorted_ascending(env):

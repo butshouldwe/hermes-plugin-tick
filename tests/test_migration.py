@@ -13,13 +13,12 @@ import os
 import pathlib
 
 import pytest
-
 from test_tick import (
+    HOUR,
+    T0,
     Clock,
     DirState,
     FakeCtx,
-    HOUR,
-    T0,
     _dir_ctx,
     _ledger,
     _rec,
@@ -35,7 +34,7 @@ def _already_migrated(monkeypatch, tmp_path):
     monkeypatch.setattr(tick, "_now", Clock(T0))
     ctx = FakeCtx({"timezone": "America/New_York"})
     state = DirState(tmp_path)
-    setattr(ctx, "state", state)
+    ctx.state = state
     files = tick.SessionFiles(tmp_path)
     old = _rec(T0 - HOUR)
     newer = _rec(T0, note="newer")
@@ -183,6 +182,7 @@ def test_unknown_age_survives_first_tool_call_and_retry(monkeypatch, tmp_path, t
         "s:boundary": _rec(cutoff, items=[dict(old, id=2)]),
         "s:expired": _rec(cutoff - 1, items=[dict(old, id=3)]),
         "s:invalid": [],
+        "ids:next": 4,
         "s:retry": _rec(T0),
     }
 
@@ -195,7 +195,8 @@ def test_unknown_age_survives_first_tool_call_and_retry(monkeypatch, tmp_path, t
     files = _ledger(ctx).files
     marker = files.dir / migration.MIGRATED
     assert not marker.exists()
-    assert _ledger(ctx).migration.legacy_record("s:invalid") is None
+    with pytest.raises(ValueError, match="legacy session record must be a JSON object"):
+        _ledger(ctx).migration.legacy_record("s:invalid")
     # Even list saves a session file, so each action must be the first call.
     if first == "list":
         assert call_tool(ctx, sid="pending", action="list") == {"ok": True, "items": [old]}
@@ -206,6 +207,7 @@ def test_unknown_age_survives_first_tool_call_and_retry(monkeypatch, tmp_path, t
     assert call_tool(ctx, sid="boundary", action="list")["items"] == legacy["s:boundary"]["items"]
     assert call_tool(ctx, sid="expired", action="list")["items"] == []
     assert not marker.exists()
+    ctx.state.set("s:invalid", None)  # Repair it as an explicit tombstone.
     tick.register(ctx)
     assert json.loads(marker.read_text())["copied"] == 1
     assert files.get("s:retry") == legacy["s:retry"]
@@ -306,39 +308,7 @@ def test_failed_retirement_keeps_the_newer_file(monkeypatch, tmp_path):
     assert call_tool(ctx, sid="plain", action="list")["items"] == []
 
 
-@pytest.mark.parametrize("sid", ["child", "not/raw"], ids=["s", "h"])
-@pytest.mark.parametrize("first", ["turn", "list"])
-def test_retired_child_does_not_inherit_twice(monkeypatch, tmp_path, sid, first):
-    key = tick._key(sid)
-    legacy = {key: _rec(None), "s:retry": _rec(None)}
-    ctx, clock, files = _partial_upgrade(monkeypatch, tmp_path, legacy)
-    assert files.get(key) == legacy[key]
-    check = call_tool(ctx, sid="parent", action="add", kind="check",
-                      text="parent check", after_minutes=0)
-    assert "parent check" in turn(ctx, sid=sid, parent="parent")
-    assert call_tool(ctx, sid=sid, action="done", id=check["id"])["ok"]
-    assert files.get(key)["inherited"] is True
-
-    clock.t += 31 * 86400
-    assert "parent check" in turn(ctx, sid="parent")  # refresh parent, collect child
-    assert not (files.dir / migration.MIGRATED).exists()
-    assert files.get(key) is None
-    retired = files.document(key)
-    if first == "list":
-        assert call_tool(ctx, sid=sid, action="list") == {"ok": True, "items": []}
-        saved = files.get(key)
-    prompt = turn(ctx, sid=sid, parent="parent")
-    listed = call_tool(ctx, sid=sid, action="list")
-    assert "[tick] now" in prompt
-    assert ("Due checks" in prompt, listed) == (False, {"ok": True, "items": []})
-    assert "parent check" not in prompt
-    assert retired == {"key": key, "retired": True, "inherited": True}
-    if first == "list":
-        assert saved["inherited"] is True and saved["items"] == []
-    assert files.get(key)["inherited"] is True
-
-
-def test_retirement_allows_first_inheritance(monkeypatch, tmp_path):
+def test_retirement_never_proves_a_legacy_copy(monkeypatch, tmp_path):
     legacy = {"s:child": _rec(None), "s:retry": _rec(None)}
     ctx, clock, files = _partial_upgrade(monkeypatch, tmp_path, legacy)
     assert call_tool(ctx, sid="child", action="list")["items"] == []
@@ -347,9 +317,10 @@ def test_retirement_allows_first_inheritance(monkeypatch, tmp_path):
                      text="first check", after_minutes=0)["ok"]
     turn(ctx, sid="parent")
     assert files.document("s:child") == {"key": "s:child", "retired": True}
-    assert "first check" in turn(ctx, sid="child", parent="parent")
+    prompt = turn(ctx, sid="child", parent="parent")
+    assert "new session" in prompt and "first check" not in prompt
 
-    # After a second expiry the inheritance bit is still not a verified copy.
+    # After a second expiry the tombstone is still not a verified copy.
     clock.t += 31 * 86400
     turn(ctx, sid="parent")
     assert files.path("s:child").exists() and files.get("s:child") is None
@@ -360,20 +331,27 @@ def test_retirement_allows_first_inheritance(monkeypatch, tmp_path):
     assert not files.path("s:child").exists()
 
 
+
 @pytest.mark.parametrize("source", ["absent", "empty", "client"])
-def test_clock_only_gc_bounds_retirements(monkeypatch, tmp_path, source):
+def test_gc_bounds_retirements_before_migration_with_ledger_off(monkeypatch, tmp_path, source):
     clock = Clock(T0)
     monkeypatch.setattr(tick, "_now", clock)
     ctx = FakeCtx({"ledger": False, "timezone": "UTC", "client_timezone": False})
     state = DirState(tmp_path)
-    setattr(ctx, "state", state)
+    ctx.state = state
     if source == "absent":
         state.path.unlink()
         monkeypatch.setattr(state, "_all", lambda: {})  # host get on a missing file
     elif source == "client":
         state.path.write_text(json.dumps({"client:device": {"tz": "UTC", "seen": T0}}))
     before = state.path.read_bytes() if state.path.exists() else None
-    tick.register(ctx)
+
+    def fail_start(_migration):
+        raise OSError("fixture: migration could not start")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(migration.Migration, "run", fail_start)
+        tick.register(ctx)
     files = _ledger(ctx).files
     for i in range(48):
         assert "[tick] now" in turn(ctx, sid=f"idle{i}")
@@ -424,13 +402,12 @@ def test_clock_only_gc_bounds_retirements(monkeypatch, tmp_path, source):
 
 
 @pytest.mark.parametrize("source", ["partial", "broken", "non-object", "unreadable"])
-def test_clock_only_gc_protects_pending_upgrade(monkeypatch, tmp_path, source):
+def test_gc_protects_pending_upgrade_with_ledger_off(monkeypatch, tmp_path, source):
     ctx, clock, files, legacy = _closed_during_migration(
         monkeypatch, tmp_path, "a/b", None
     )
     key = tick._key("a/b")
     ctx.settings.update(ledger=False, client_timezone=False)
-    tick.register(ctx)
     # An existing trigger can run GC even when a new session cannot read state.
     files.set("s:trigger", _rec(clock.t - HOUR))
     if source == "unreadable":
@@ -439,6 +416,16 @@ def test_clock_only_gc_protects_pending_upgrade(monkeypatch, tmp_path, source):
         ctx.state.path.write_text("{" if source == "broken" else "[]")
     path = files.root / "state.json"
     before = path.read_bytes()
+    real_set = tick.SessionFiles.set
+
+    def fail_pending(self, name, record):
+        if name == "s:retry":
+            raise OSError("fixture: migration is still partial")
+        return real_set(self, name, record)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tick.SessionFiles, "set", fail_pending)
+        tick.register(ctx)
     turn(ctx, sid="trigger")
     assert files.get("s:trigger")["last"] == clock.t
     assert files.path(key).exists()
@@ -469,14 +456,14 @@ def test_register_copies_unknown_age_and_later_live_records_once(monkeypatch, tm
         "s:neg_huge": {"touched": -(10**400)},
         "h:boundary": {"touched": cutoff},
     }
-    legacy = {**kept, "s:invalid": [], "s:expired": _rec(cutoff - 1), "s:later": _rec(T0)}
+    legacy = {**kept, "s:tombstone": None, "s:expired": _rec(cutoff - 1), "s:later": _rec(T0)}
     ctx, _ = _dir_ctx(monkeypatch, tmp_path, legacy)
     files = _ledger(ctx).files
     assert files.get("s:later") == legacy["s:later"]
     for key, rec in kept.items():
         # Compare the JSON because NaN is not equal to itself.
         assert json.dumps(files.get(key), sort_keys=True) == json.dumps(rec, sort_keys=True), key
-    assert files.get("s:invalid") is None
+    assert files.get("s:tombstone") is None
     assert files.get("s:expired") is None
     marker = files.dir / migration.MIGRATED
     assert json.loads(marker.read_text())["copied"] == len(kept) + 1
@@ -496,6 +483,48 @@ def test_a_non_finite_legacy_value_does_not_stop_migration(monkeypatch, tmp_path
     files = _ledger(ctx).files
     assert files.get("s:after") is not None and files.get("s:inf") is not None
     assert (files.dir / migration.MIGRATED).exists()
+
+
+@pytest.mark.parametrize("sid,bad", [("plain", [1]), ("raw/path", 7)], ids=["list", "int"])
+def test_malformed_legacy_session_retries_at_restart_with_ledger_off(monkeypatch, tmp_path, sid, bad):
+    key = tick._key(sid)
+    healthy = _rec(T0)
+    files = tick.SessionFiles(tmp_path / "plugin-data")
+    files.set("s:newer", healthy)
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {key: bad, "s:healthy": healthy, "s:newer": bad},
+                      settings={"ledger": False})
+    marker = files.dir / migration.MIGRATED
+    assert files.get("s:healthy") == healthy
+    assert ctx.state.get(key) == bad
+    assert not marker.exists(), "a malformed legacy session must keep migration pending"
+
+    repaired = _rec(T0, obs=[{"t": T0, "tool": "mcp_repaired", "status": "ok"}])
+    ctx.state.set(key, repaired)
+    tick.register(ctx)
+    assert files.get(key) == repaired
+    assert files.get("s:healthy") == healthy
+    assert files.get("s:newer") == healthy
+    assert marker.is_file()
+
+
+@pytest.mark.parametrize("bad", [[1], 7], ids=["list", "int"])
+def test_malformed_legacy_session_is_not_replaced_during_pending_migration(monkeypatch, tmp_path, bad):
+    # A separate unreadable destination keeps migration pending without relying on F8.
+    files = tick.SessionFiles(tmp_path / "plugin-data")
+    files.set("s:blocked", _rec(T0))
+    files.path("s:blocked").write_text("{")
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {"s:damaged": bad, "s:blocked": _rec(T0)},
+                      settings={"ledger": False})
+    assert not (files.dir / migration.MIGRATED).exists()
+
+    assert "[tick] now " in turn(ctx, sid="damaged")
+    assert not files.path("s:damaged").exists(), "an unreadable source must not become an empty session"
+    assert ctx.state.get("s:damaged") == bad
+
+    ctx.state.set("s:damaged", _rec(T0, obs=[{"t": T0, "tool": "mcp_repaired", "status": "ok"}]))
+    ctx.hooks["pre_auxiliary_call"](aux_task="compress", session_id="damaged")
+    assert "mcp_repaired" in turn(ctx, sid="damaged")
+    assert files.get("s:damaged")["obs"][0]["tool"] == "mcp_repaired"
 
 
 class StrictHostState(DirState):
@@ -522,7 +551,7 @@ class StrictHostState(DirState):
 @pytest.mark.parametrize("sid", ["plain", "raw/path"], ids=["s", "h"])
 def test_legacy_surrogate_row_leaves_store_and_host_tz_write_succeeds(monkeypatch, tmp_path, sid):
     monkeypatch.setattr(tick, "_now", Clock(T0))
-    ctx = FakeCtx({"timezone": "America/New_York"})
+    ctx = FakeCtx({"timezone": "America/New_York", "ledger": True})
     state = ctx.state = StrictHostState(tmp_path)
     key = tick._key(sid)
     record = _rec(T0, items=[{"id": 1, "kind": "open", "text": "legacy \ud800", "t": T0 - 60}])
@@ -581,8 +610,7 @@ def test_the_compaction_lock_is_the_host_writers_lock(tmp_path):
         return  # no cross-process flock to prove on this platform
     with host._locked_plugin_state(state):
         assert lock_path.exists()
-        with pytest.raises(TimeoutError):
-            with tick._bounded("tick:test:hostlock", lock_path, wait=0.05):
-                pass
+        with pytest.raises(TimeoutError), tick._bounded("tick:test:hostlock", lock_path, wait=0.05):
+            pass
     with tick._bounded("tick:test:hostlock", lock_path, wait=0.05):
         pass  # released: tick can take the host's lock now

@@ -1,14 +1,13 @@
 """R1: shared-state writers preserve host JSON values and require a real flock."""
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
-
-from test_read_or_refuse import _ITEM, _restart
-from test_tick import DirState, FileState, T0, _ledger, _rec, call_tool, env, tick, turn
+from test_read_or_refuse import _ITEM
+from test_tick import T0, DirState, FileState, _ledger, _rec, call_tool, tick, turn
 from tick_under_test import migration
 
 
@@ -26,21 +25,17 @@ def test_shared_writer_preserves_client_values(env, tmp_path, sid, writer, clien
     # The whole-store writer now emits the host fe007ba1 format: indent=2, raw
     # UTF-8 for ordinary text and an escape for each lone surrogate.
     ascii_client = client_mode == "escaped"
-    fragment = b""
     session = writer.startswith("session")
     adding = writer.startswith("add")
     items = [] if adding else [_ITEM]
-    if session and ascii_client:
-        # Test both the reported parent fault and a retry with a surrogate
-        # that lives only in the unrelated client value.
-        items = ([{**_ITEM, "text": "\udfff"}] if writer == "session-surrogate"
-                 else {"items": True})
+    if writer == "session-surrogate":
+        items = [{**_ITEM, "text": "\udfff"}]
     store = {key: _rec(T0 - 40 * 86400 if writer == "gc" else T0,
                        items=items),
              **client, "client:device": None}
     if writer == "add-seeded":
         store.update({"ids:next": 4, "ids:seeded": True})
-    raw = json.dumps(store, ensure_ascii=ascii_client).encode()
+    raw = json.dumps(store, ensure_ascii=ascii_client).replace("\udfff", "\\udfff").encode()
     if client_mode == "duplicate":
         raw = raw[:-1] + b', "client:foreign": null}'
     state.path.write_bytes(raw)
@@ -63,7 +58,7 @@ def test_shared_writer_preserves_client_values(env, tmp_path, sid, writer, clien
             except UnicodeEncodeError:
                 pytest.fail("compaction could not save a verified removal", pytrace=False)
     elif session:
-        turn(ctx, sid="child", parent=sid)
+        turn(ctx, sid=sid)
     elif writer == "gc":
         plugin._gc()
     else:
@@ -81,17 +76,8 @@ def test_shared_writer_preserves_client_values(env, tmp_path, sid, writer, clien
         return
     disk = json.loads(stored)
     if session:
-        if ascii_client and writer == "session-surrogate":
-            # C3: a surrogate-bearing parent is faithful and usable, so the
-            # child inherits it on the first turn instead of deferring.
-            assert "inherit_from" not in disk["s:child"]
-            assert disk["s:child"]["items"] == [{**_ITEM, "text": "\udfff"}]
-        elif ascii_client:
-            assert disk.get("s:child", {}).get("inherit_from") == [sid], "first turn lost pending parent"
-            assert disk["s:child"]["items"] == []
-        else:
-            assert disk["s:child"]["items"] == [_ITEM]
-        assert disk[key] == store[key]
+        assert disk[key]["items"] == items
+        assert disk[key]["last"] == clock.t
     elif writer == "gc":
         assert key not in disk, "fallback GC did not retire the expired ledger"
     elif adding:
@@ -111,21 +97,6 @@ def test_shared_writer_preserves_client_values(env, tmp_path, sid, writer, clien
         assert not any(0xD800 <= ord(ch) <= 0xDFFF for ch in stored_text)
     assert {k: v for k, v in disk.items() if k.startswith("client:")} == {
         **client, "client:device": None}
-
-    if session and ascii_client:
-        disk[key]["items"] = [_ITEM]
-        state.path.write_text(json.dumps(disk, ensure_ascii=ascii_client), encoding="utf-8")
-        ctx = _restart(ctx)
-        clock.t += 1
-        turn(ctx, sid="child")
-        turn(ctx, sid="child")
-        child = state._all()["s:child"]
-        expected = ([{**_ITEM, "text": "\udfff"}] if writer == "session-surrogate" else [_ITEM])
-        assert child["items"] == expected and "inherit_from" not in child
-        stored = state.path.read_bytes()
-        assert "café 🐈".encode("utf-8") in stored
-        if ascii_client:
-            assert b"\\ud800" in stored
 
 
 @pytest.mark.parametrize("sid", ["plain", "raw/path"], ids=["s", "h"])

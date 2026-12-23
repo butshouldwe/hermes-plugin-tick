@@ -1,4 +1,5 @@
 """Spec A2-A8: lone surrogates store exactly and leave Tick escaped."""
+import itertools
 import json
 import logging
 import math
@@ -6,9 +7,7 @@ import random
 import tracemalloc
 
 import pytest
-
-from test_tick import DirState, FileState, T0, _ledger, _rec, call_tool, env, tick, turn
-
+from test_tick import T0, DirState, FileState, _ledger, _rec, call_tool, tick, turn
 
 _ITEM = {"id": 1, "kind": "open", "text": "recover me", "t": T0 - 60}
 SURROGATE = "\ud800"
@@ -19,7 +18,7 @@ EMOJI = "\U0001f600"
 def _has_two_halves(text):
     return any(
         0xD800 <= ord(a) <= 0xDBFF and 0xDC00 <= ord(b) <= 0xDFFF
-        for a, b in zip(text, text[1:])
+        for a, b in itertools.pairwise(text)
     )
 
 
@@ -65,32 +64,32 @@ def test_turn_output_escapes_surrogate_for_host(env, tmp_path, store_kind, scena
     assert SURROGATE not in out
 
 
-@pytest.mark.parametrize("sid", ["parent", "parent/raw"], ids=["s", "h"])
-def test_migrated_surrogate_parent_inherits_once_with_escaped_context(env, tmp_path, sid):
+@pytest.mark.parametrize("sid", ["legacy", "legacy/raw"], ids=["s", "h"])
+def test_migrated_surrogate_record_replays_once_with_escaped_context(env, tmp_path, sid):
     ctx, _ = env()
     ctx.state = DirState(tmp_path)
     key = tick._key(sid)
-    parent_item = {**_ITEM, "id": 1, "text": "parent " + SURROGATE}
-    parent = _rec(T0, compacted=True, items=[parent_item])
-    ctx.state.path.write_text(json.dumps({key: parent}))
+    item = {**_ITEM, "id": 1, "text": "legacy " + SURROGATE}
+    legacy = _rec(T0, compacted=True, items=[item])
+    ctx.state.path.write_text(json.dumps({key: legacy}))
     tick.register(ctx)
     files = _ledger(ctx).files
-    assert files.get(key) == parent
+    assert files.get(key) == legacy
     stored = files.path(key).read_bytes()
     stored.decode("utf-8")
     assert b"\\ud800" in stored
 
-    out = turn(ctx, sid="child", parent=sid)
+    out = turn(ctx, sid=sid)
     out.encode("utf-8")
-    assert "parent \\ud800" in out
+    assert "legacy \\ud800" in out
     assert SURROGATE not in out
-    child = files.get("s:child")
-    assert "inherit_from" not in child
-    assert child["items"] == [parent_item]
+    assert files.get(key)["items"] == [item]
 
-    second = turn(ctx, sid="child")
+    second = turn(ctx, sid=sid)
     second.encode("utf-8")
-    assert files.get("s:child")["items"] == [parent_item]
+    assert "legacy \\ud800" not in second
+    assert files.get(key)["items"] == [item]
+
 
 
 def test_write_json_keeps_raw_utf8_and_escapes_only_lone_surrogates(tmp_path):
@@ -99,7 +98,7 @@ def test_write_json_keeps_raw_utf8_and_escapes_only_lone_surrogates(tmp_path):
     tick._write_json(path, obj, sync=True)
     raw = path.read_bytes()
     raw.decode("utf-8")
-    assert "café 🐈".encode("utf-8") in raw
+    assert "café 🐈".encode() in raw
     assert b'"lone": "a\\ud800b"' in raw
     assert json.loads(raw.decode("utf-8")) == obj
 
@@ -179,7 +178,7 @@ def test_stored_surrogates_reload_identically_and_raw_utf8_stays_raw(tmp_path):
         tick._write_json(path, obj)
         raw = path.read_bytes()
         decoded = raw.decode("utf-8")
-        assert "café 🐈".encode("utf-8") in raw
+        assert "café 🐈".encode() in raw
         assert json.loads(decoded) == obj
         result.append(text)
     assert any(SURROGATE in text for text in result)

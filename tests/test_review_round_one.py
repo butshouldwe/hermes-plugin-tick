@@ -1,44 +1,12 @@
-"""R1: retain pending inheritance and refuse lossy shared-store rewrites."""
+"""R1: refuse lossy shared-store rewrites."""
 import json
 import multiprocessing
 import os
 import pathlib
 
 import pytest
-
-from test_read_or_refuse import _BOM, _ITEM, _restart, _store
-from test_tick import DirState, FileState, HOUR, T0, _ledger, _rec, call_tool, env, tick, turn
-
-
-@pytest.mark.parametrize("sid", ["parent", "parent/raw"], ids=["s", "h"])
-@pytest.mark.parametrize("fault", ["items", "obs", "render", "ancestry"])
-def test_unusable_parent_preserves_first_turn_retry(env, tmp_path, sid, fault):
-    ctx, _ = env()
-    ctx.state = DirState(tmp_path)
-    tick.register(ctx)
-    files = _ledger(ctx).files
-    key = tick._key(sid)
-    parent = _rec(T0, items=[_ITEM], compacted=True)
-    broken = {
-        "items": {"items": True},
-        "obs": {"obs": [{"t": None}, {"t": T0}]},
-        "surrogate": {"items": [{**_ITEM, "text": "\ud800"}]},
-        "render": {"items": [{**_ITEM, "kind": "check", "due": "tomorrow"}]},
-        "ancestry": {"inherit_from": 7},
-    }
-    raw = _BOM + json.dumps({"key": key, "record": {**parent, **broken[fault]}}).encode()
-    files.path(key).write_bytes(raw)
-    turn(ctx, sid="child", parent=sid)
-    child = files.get("s:child")
-    assert child is not None and child.get("inherit_from") == [sid], "first turn lost pending parent"
-    assert child["items"] == [] and child["obs"] == [], "failed merge leaked parent data"
-    assert files.path(key).read_bytes() == raw
-    files.set(key, parent)
-    ctx = _restart(ctx)
-    turn(ctx, sid="child")
-    turn(ctx, sid="child")
-    child = files.get("s:child")
-    assert child["items"] == [_ITEM] and "inherit_from" not in child
+from test_read_or_refuse import _BOM, _ITEM, _store
+from test_tick import HOUR, T0, DirState, FileState, _ledger, _rec, call_tool, tick
 
 
 @pytest.mark.parametrize("target", ["gc", "ids:next", "ids:seeded", "session"])
@@ -243,8 +211,7 @@ def test_fallback_update_refuses_distinct_json_snapshots(env, tmp_path, before, 
     path = ctx.state.path
     path.write_text(json.dumps(before))
     changed = json.dumps(after).encode()
-    with pytest.raises(TimeoutError, match="busy: session changed"):
-        with _ledger(ctx).update("iris") as data:
-            data["compacted"] = True
-            path.write_bytes(changed)  # Exact on-disk value at the next locked read.
+    with pytest.raises(TimeoutError, match="busy: session changed"), _ledger(ctx).update("iris") as data:
+        data["compacted"] = True
+        path.write_bytes(changed)  # Exact on-disk value at the next locked read.
     assert path.read_bytes() == changed, "stale update replaced a distinct JSON value"

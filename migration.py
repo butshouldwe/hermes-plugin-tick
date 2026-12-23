@@ -22,9 +22,18 @@ import os
 import pathlib
 import tempfile
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
-from . import _bounded, _escape_surrogates, _present, _read_json_object, _session_expired, _write_json, _write_shared_json
+from . import (
+    _bounded,
+    _escape_surrogates,
+    _present,
+    _read_json_object,
+    _session_expired,
+    _without_ancestry,
+    _write_json,
+    _write_shared_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +62,7 @@ def state_lock_path(path: pathlib.Path) -> pathlib.Path:
     return path.with_name(f".{path.name}.lock")
 
 
-def _read_store(path: pathlib.Path) -> Dict[str, Any]:
+def _read_store(path: pathlib.Path) -> dict[str, Any]:
     return _read_json_object(path) or {}
 
 
@@ -62,7 +71,7 @@ _SHARED_STATE_LOCK_WAIT_S = 5.0
 
 
 @contextlib.contextmanager
-def _shared_state_lock(path: pathlib.Path, *, wait: Optional[float] = None):
+def _shared_state_lock(path: pathlib.Path, *, wait: float | None = None):
     """Hold the host's sibling flock for one shared-store write."""
     if os.name != "posix":
         raise ValueError("tick: shared state lock unavailable: POSIX flock required")
@@ -166,7 +175,7 @@ def _atomic_shared_write(path: pathlib.Path, data: Dict[str, Any], *, limit: int
 
 
 def write_shared_state(path: pathlib.Path, key: str, value: Any, *,
-                       wait: Optional[float] = None, quota: Optional[int] = None) -> None:
+                       wait: float | None = None, quota: int | None = None) -> None:
     """Set (or delete, for None) one key in the host shared state.json.
 
     Reads with the strict store reader under the host's sibling flock, encodes
@@ -193,7 +202,7 @@ def write_shared_state(path: pathlib.Path, key: str, value: Any, *,
 
 
 @contextlib.contextmanager
-def locked_store(path: pathlib.Path, *, wait: Optional[float] = None):
+def locked_store(path: pathlib.Path, *, wait: float | None = None):
     """Read the exact document the caller may replace while holding the writer lock."""
     if os.name != "posix":
         raise ValueError("tick: shared ledger writes require the host's POSIX file lock")
@@ -203,7 +212,7 @@ def locked_store(path: pathlib.Path, *, wait: Optional[float] = None):
         yield _read_store(path)
 
 
-def _verified_copy(path: pathlib.Path, key: str, record: Dict[str, Any]) -> bool:
+def _verified_copy(path: pathlib.Path, key: str, record: dict[str, Any]) -> bool:
     """Compare the entire SessionFiles.set envelope, not reader defaults."""
     def encoded(doc):
         # JSON distinguishes true, 1, and 1.0 where Python equality does not.
@@ -213,9 +222,17 @@ def _verified_copy(path: pathlib.Path, key: str, record: Dict[str, Any]) -> bool
 
     try:
         document = _read_json_object(path)
-        return encoded(document) == encoded({"key": key, "record": record})
+        if document is not None and isinstance(document.get("record"), dict):
+            document = {**document, "record": _without_ancestry(document["record"])}
+        return encoded(document) == encoded({"key": key, "record": _without_ancestry(record)})
     except (OSError, ValueError, OverflowError, RecursionError):
         return False
+
+
+def _legacy_session_object(rec: Any) -> dict[str, Any]:
+    if not isinstance(rec, dict):
+        raise ValueError("tick: legacy session record must be a JSON object")
+    return rec
 
 
 class Migration:
@@ -256,14 +273,15 @@ class Migration:
             return state.get(key)
         return _read_store(pathlib.Path(path)).get(key)
 
-    def legacy_record(self, key: str) -> Optional[Dict[str, Any]]:
+    def legacy_record(self, key: str) -> dict[str, Any] | None:
         """The 0.2.x record for ``key`` from the shared store, if live; a full parse,
         paid only for a session's first write while migration is incomplete."""
         rec = self.shared_record(key)
+        if rec is None:
+            return None
+        record = _legacy_session_object(rec)
         cutoff = _now() - self.ledger.cfg.session_ttl_days * 86400
-        if isinstance(rec, dict) and not _session_expired(rec, cutoff):
-            return rec
-        return None
+        return None if _session_expired(record, cutoff) else record
 
     def run(self) -> int:
         """Once per profile: copy live session records out of the shared store.
@@ -285,14 +303,14 @@ class Migration:
             cutoff = _now() - self.ledger.cfg.session_ttl_days * 86400
             copied = failed = 0
             for k, rec in legacy.items():
-                if not k.startswith(("s:", "h:")) or not isinstance(rec, dict):
+                if not k.startswith(("s:", "h:")) or rec is None:
                     continue
-                if _session_expired(rec, cutoff):
+                if isinstance(rec, dict) and _session_expired(rec, cutoff):
                     continue
                 try:
                     with _bounded(k, files.lock_file(k)):
                         if files.document(k) is None:
-                            files.set(k, rec)
+                            files.set(k, _legacy_session_object(rec))
                             copied += 1
                 except Exception as exc:
                     failed += 1
@@ -328,9 +346,9 @@ class Migration:
                         continue
                     if value is None:
                         continue
-                    if isinstance(value, dict) and key.startswith(("s:", "h:")):
-                        if _verified_copy(files.path(key), key, value):
-                            continue
+                    if (isinstance(value, dict) and key.startswith(("s:", "h:"))
+                            and _verified_copy(files.path(key), key, value)):
+                        continue
                     kept[key] = value
                 if len(kept) != len(legacy):
                     _write_shared_json(path, kept, sync=True)

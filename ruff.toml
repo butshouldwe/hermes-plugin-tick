@@ -1,0 +1,17 @@
+line-length = 100
+target-version = "py311"
+extend-exclude = ["receipts"]
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = [
+    "E501", # Wrapping existing prose, fixtures and literals belongs in a formatting pass.
+    "SIM115", # Descriptors in the state readers and lock code have explicit cleanup paths.
+    "SIM108", # Keep the two multi-line subprocess fixtures as distinct blocks.
+]
+
+[lint.per-file-ignores]
+"__init__.py" = ["UP006", "UP035", "UP045"] # Keep path writer and guarded reader annotations unchanged.
+"dashboard/plugin_api.py" = ["UP006", "UP035"] # Keep the atomic path writer unchanged.
+"migration.py" = ["UP006", "UP035"] # Keep the atomic path writer unchanged.
+"tests/benchmark_tick_hot_path.py" = ["E402"] # The supplied checkout selects the imported harness.
