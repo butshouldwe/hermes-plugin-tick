@@ -199,14 +199,6 @@ def test_newline_injection_does_not_survive_replay(env):
 # --- invariants that must not change --------------------------------------------
 
 
-def test_ledger_items_still_recorded(env):
-    ctx = env({"ledger": True})
-    handler = ctx.tools["tick"][2]
-    r = json.loads(handler({"action": "add", "kind": "open", "text": "hello"}, session_id="s1"))
-    assert r.get("ok") is True
-    assert ctx.state.data[tick._key("s1")]["items"], "ledger items must still be recorded"
-
-
 def test_clock_line_still_injected(env):
     ctx = env()
     text = turn(ctx)
@@ -304,17 +296,10 @@ def test_untrusted_escapes_line_separators(env):
     assert "\\u2028" in out and "\\u2029" in out
 
 
-def test_ledger_item_replay_escapes_bidi_in_injected_context(env):
+def test_observation_replay_escapes_bidi_in_injected_context(env):
     """F2 complete path: the escape must survive into what pre_llm_call emits."""
-    ctx = env({"ledger": True})
-    handler = ctx.tools["tick"][2]
-    handler({"action": "add", "kind": "open",
-             "text": "benign\u202edesigned"}, session_id="s1")
-    # Ledger items are only replayed on a stale or compacted turn, so age the
-    # session past stale_after_minutes before reading the injected context.
-    led = tick.Ledger(ctx, tick.Settings(ctx))
-    with led.update("s1") as data:
-        data["last"] = tick._now() - 7200
+    ctx = env({"observation_details": True})
+    _stale_session(ctx, "benign\u202edesigned")
     context = turn(ctx, history=[{"role": "user", "content": "x"},
                                  {"role": "assistant", "content": "y"}])
     assert "\\u202e" in context

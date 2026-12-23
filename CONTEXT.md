@@ -5,6 +5,6 @@
 - **Stale**: a gap longer than the configured threshold; earlier observations
   of mutable state may no longer hold.
 - **Ledger**: per-session record of observations (tool calls with time and
-  outcome) and commitments (decisions, open items, next checks).
-- **Reconcile**: after a stale gap or a compaction, re-show the ledger entries
+  outcome).
+- **Reconcile**: after a stale gap or a compaction, re-show the observations
   that may have changed so the agent re-checks before acting.

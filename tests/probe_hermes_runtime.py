@@ -32,18 +32,14 @@ def probe(case, home):
     assert isinstance(files, tick.SessionFiles) and files.root == ctx.state.data_dir
     assert ctx.get_config("ledger") is settings.get("ledger")
     tick.register(ctx)
-    entry = registry.get_entry("tick")
-    assert entry is not None, "manifest tool is not registered"
+    assert registry.get_entry("tick") is None, "removed tool is still registered"
     def names(**kwargs):
         definitions = get_tool_definitions(enabled_toolsets=["tick"], quiet_mode=True, **kwargs)
         return [definition["function"]["name"] for definition in definitions]
 
     raw = names(skip_tool_search_assembly=True)
     model = names()
-    if case == "true":
-        assert raw == ["tick"] and ("tick" in model or "tool_search" in model), (raw, model)
-    else:
-        assert raw == model == [], f"model offered {model} (catalog: {raw}) for ledger {case}"
+    assert raw == model == [], f"model offered {model} (catalog: {raw}) for ledger {case}"
     print(f"ledger {case}: {type(ctx.state).__name__} -> {type(files).__name__}; "
           f"catalog: {raw}; model tools: {model}", flush=True)
 

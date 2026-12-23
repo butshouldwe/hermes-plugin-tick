@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 from test_tick import (
@@ -17,7 +18,6 @@ from test_tick import (
     _item,
     _ledger,
     _rec,
-    call_tool,
     tick,
     tool,
     turn,
@@ -31,11 +31,11 @@ def test_child_starts_without_parent_history(monkeypatch, tmp_path, ledger, comp
     ctx, clock = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": ledger})
     turn(ctx, sid="parent")
     tool(ctx, "mcp_parent_observation", {}, sid="parent")
-    if ledger:
-        assert call_tool(ctx, sid="parent", action="add", kind="open", text="parent item")["ok"]
+    files = _ledger(ctx).files
+    record = files.get("s:parent")
+    files.set("s:parent", {**record, "items": [_item(1, "open", "parent item")]})
     if compacted:
         ctx.hooks["pre_auxiliary_call"](aux_task="compress", session_id="parent")
-    files = _ledger(ctx).files
     parent_before = files.path("s:parent").read_bytes()
     clock.t += idle
 
@@ -45,23 +45,31 @@ def test_child_starts_without_parent_history(monkeypatch, tmp_path, ledger, comp
     assert "reconcile:" not in text and "mcp_parent_observation" not in text
     assert "parent item" not in text
     child = files.get("s:child")
-    assert child["obs"] == [] and child["items"] == []
+    assert child["obs"] == [] and "items" not in child
     assert "inherited" not in child and "inherit_from" not in child
     assert files.path("s:parent").read_bytes() == parent_before
 
 
-@pytest.mark.parametrize("shape", ["scalar-items", "scalar-ancestry", "string-ancestry", "torn-file"])
+@pytest.mark.parametrize("shape", ["scalar-items", "scalar-ancestry", "string-ancestry", "torn-file",
+                                  "duplicate-ids", "non-integer-ids", "repair-between-turns"])
 def test_damaged_parent_does_not_stop_child_reconcile(monkeypatch, tmp_path, shape):
     ctx, clock = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": False})
     files = _ledger(ctx).files
     damage = {"scalar-items": {"items": True}, "scalar-ancestry": {"inherit_from": 7},
-              "string-ancestry": {"inherit_from": "ancestor"}, "torn-file": {}}[shape]
+              "string-ancestry": {"inherit_from": "ancestor"}, "torn-file": {},
+              "duplicate-ids": {"items": [_item(1, "open", "first"), _item(1, "open", "second")]},
+              "non-integer-ids": {"items": [_item(True, "open", "boolean"), _item(1.0, "open", "float")]},
+              "repair-between-turns": {"items": 7}}[shape]
     parent = _rec(T0, obs=[{"t": T0, "tool": "mcp_parent"}], **damage)
     raw = "{" if shape == "torn-file" else json.dumps({"key": "s:parent", "record": parent})
     files.dir.mkdir(exist_ok=True)
     files.path("s:parent").write_text(raw)
     parent_before = files.path("s:parent").read_bytes()
     turn(ctx, sid="child", parent="parent")
+    if shape == "repair-between-turns":
+        parent["items"] = [_item(1, "open", "closed parent item", done=True)]
+        files.path("s:parent").write_text(json.dumps({"key": "s:parent", "record": parent}))
+        parent_before = files.path("s:parent").read_bytes()
     tool(ctx, "mcp_child", {}, sid="child")
     clock.t += 3 * HOUR
 
@@ -69,6 +77,7 @@ def test_damaged_parent_does_not_stop_child_reconcile(monkeypatch, tmp_path, sha
 
     assert "reconcile: stale gap" in text and "mcp_child" in text and "mcp_parent" not in text
     child = files.get("s:child")
+    assert "items" not in child
     assert "inherited" not in child and "inherit_from" not in child
     assert files.path("s:parent").read_bytes() == parent_before
 
@@ -96,10 +105,10 @@ def test_old_inheritance_fields_are_ignored_on_read_and_not_written(monkeypatch,
 
 
 @pytest.mark.parametrize("adapter", ["pathless", "file"])
-@pytest.mark.parametrize("operation", ["turn", "capture", "compact", "list"])
+@pytest.mark.parametrize("operation", ["turn", "capture", "compact"])
 def test_malformed_fallback_session_is_not_overwritten(monkeypatch, tmp_path, adapter, operation):
     monkeypatch.setattr(tick, "_now", Clock(T0))
-    ctx = FakeCtx({"timezone": "UTC", "ledger": operation == "list"})
+    ctx = FakeCtx({"timezone": "UTC"})
     state = FileState(tmp_path / "state.json") if adapter == "file" else FakeState()
     monkeypatch.setattr(ctx, "state", state)
     state.set("s:s1", [1])
@@ -110,60 +119,26 @@ def test_malformed_fallback_session_is_not_overwritten(monkeypatch, tmp_path, ad
         assert "[tick] now " in turn(ctx)
     elif operation == "capture":
         tool(ctx, "mcp_observed", {})
-    elif operation == "compact":
-        ctx.hooks["pre_auxiliary_call"](aux_task="compress", session_id="s1")
     else:
-        assert call_tool(ctx, action="list")["ok"] is False
+        ctx.hooks["pre_auxiliary_call"](aux_task="compress", session_id="s1")
 
     after = state.path.read_bytes() if isinstance(state, FileState) else state.get("s:s1")
     assert after == before
 
 
-@pytest.mark.parametrize("done", ["false", [], {"at": T0}, float("nan"), float("inf")],
-                         ids=["string", "array", "object", "nan", "infinity"])
-def test_invalid_done_never_allows_pruning(monkeypatch, tmp_path, done):
-    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {"ids:next": 2}, settings={"max_items": 1})
-    files = _ledger(ctx).files
-    files.set("s:s1", _rec(T0, items=[_item(1, "check", "keep me", done=done)]))
-    before = files.path("s:s1").read_bytes()
-    counter = files.root / "ids.json"
-    counter_before = counter.read_bytes()
-
-    assert call_tool(ctx, action="add", kind="open", text="another")["ok"] is False
-    assert files.path("s:s1").read_bytes() == before
-    assert counter.read_bytes() == counter_before
-
-
-@pytest.mark.parametrize("done", [True, T0], ids=["legacy-boolean", "close-time"])
-def test_valid_closed_history_can_still_be_pruned(monkeypatch, tmp_path, done):
-    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {"ids:next": 2}, settings={"max_items": 1})
-    files = _ledger(ctx).files
-    files.set("s:s1", _rec(T0, items=[_item(1, "check", "closed", done=done)]))
-    assert call_tool(ctx, action="add", kind="open", text="another")["id"] == 2
-    assert [item["id"] for item in files.get("s:s1")["items"]] == [2]
-
-
 @pytest.mark.parametrize("bad", [[1], _rec(T0, items=True)], ids=["session", "items"])
-def test_unknown_legacy_id_high_water_refuses_allocation(monkeypatch, tmp_path, caplog, bad):
+def test_legacy_session_can_migrate_with_opaque_items_or_after_repair(monkeypatch, tmp_path, bad):
     ctx, _ = _dir_ctx(monkeypatch, tmp_path, {"s:legacy": bad})
     files = _ledger(ctx).files
-    ids = files.root / "ids.json"
-    assert not ids.exists() and not (files.root / "ids.seeded").exists()
-    assert "item adds refuse" in caplog.text
-    assert call_tool(ctx, sid="other", action="add", kind="open", text="new")["ok"] is False
-    assert not ids.exists()
-
-    repaired = _rec(T0, items=[_item(1, "open", "old")])
     if isinstance(bad, dict):
         assert _ledger(ctx).migration.done(files)
         tick.register(ctx)
-        assert not ids.exists()
-        ids.write_text(json.dumps({"next": 2}))  # operator supplies the missing high-water mark
+        assert files.get("s:legacy") == bad
     else:
+        repaired = _rec(T0, items=[_item(1, "open", "old")])
         ctx.state.set("s:legacy", repaired)
         tick.register(ctx)
         assert files.get("s:legacy") == repaired
-    assert call_tool(ctx, sid="other", action="add", kind="open", text="new")["id"] == 2
 
 
 def test_migration_keeps_own_history_but_drops_old_ancestry(monkeypatch, tmp_path):
@@ -194,3 +169,41 @@ def test_gc_retirement_still_shields_pending_migration_without_ancestry(monkeypa
     assert plugin.ledger.load("expired")["last"] is None
     tick.register(ctx)
     assert files.document(key) == {"key": key, "retired": True}
+
+
+def test_concurrent_sessions_keep_every_observation(monkeypatch, tmp_path):
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path)
+
+    def work(n):
+        for j in range(5):
+            tool(ctx, f"mcp_observed_{n}_{j}", {}, sid=f"p{n}")
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    files = _ledger(ctx).files
+    assert all(
+        [o["tool"] for o in files.get(f"s:p{n}")["obs"]] == [f"mcp_observed_{n}_{j}" for j in range(5)]
+        for n in range(8)
+    )
+
+
+def test_a_failed_migration_keeps_the_original_shared_state(monkeypatch, tmp_path):
+    legacy = {
+        "s:parent": _rec(T0 - HOUR, items=[{"id": 5, "kind": "open", "text": "p", "done": False, "t": T0}]),
+        "ids:next": 6,
+        "s:dead": None,
+    }
+    real_set = tick.SessionFiles.set
+
+    def refuse_parent(self, key, record):
+        if key == "s:parent":
+            raise OSError("disk full")
+        return real_set(self, key, record)
+
+    monkeypatch.setattr(tick.SessionFiles, "set", refuse_parent)
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, legacy)
+    assert json.loads((tmp_path / "plugin-data" / "state.json").read_bytes()) == legacy
+    assert not _ledger(ctx).migration.done(_ledger(ctx).files)

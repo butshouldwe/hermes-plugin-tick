@@ -34,8 +34,8 @@ from test_tick import (
     FileState,
     _ledger,
     _rec,
-    call_tool,
     tick,
+    tool,
     turn,
 )
 
@@ -214,7 +214,7 @@ def test_retained_surrogates_no_longer_block_dashboard_or_tz_writes(
     state.path.parent.mkdir(parents=True, exist_ok=True)
     state.path.write_bytes(json.dumps(legacy, ensure_ascii=True).encode("utf-8"))
     recorded = state if files else state.pathless()
-    ctx = FakeCtx({"timezone": "UTC", "observe": ["*"], "observation_details": True, "ledger": True})
+    ctx = FakeCtx({"timezone": "UTC", "observe": ["*"], "observation_details": True})
     ctx.state = recorded
     monkeypatch.setattr(tick, "_now", lambda: T0)
     assert tick.register(ctx) is None
@@ -251,7 +251,7 @@ def test_retained_surrogates_no_longer_block_dashboard_or_tz_writes(
     for k, v in retained.items():
         assert k in after_command and _canon(after_command[k]) == _canon(v), k
 
-    result = call_tool(ctx, action="tz", zone="Asia/Tokyo")
+    result = ctx.hooks["pre_llm_call"].__self__.set_zone("Asia/Tokyo")
     assert result["ok"] is True, result
     after_tool = json.loads(state.path.read_text(encoding="utf-8"))
     assert after_tool["client:override"]["tz"] == "Asia/Tokyo"
@@ -354,8 +354,8 @@ def test_ambiguous_store_refuses_every_write_without_mutation(
     out.encode("utf-8")
     assert "unavailable" in out
     assert state.path.read_bytes() == before and state.path.stat().st_ino == inode
-    result = call_tool(ctx, action="tz", zone="Asia/Tokyo")
-    assert result["ok"] is False
+    out = ctx.commands["tz"]("Asia/Tokyo")
+    assert "unavailable" in out
     assert state.path.read_bytes() == before and state.path.stat().st_ino == inode
 
 
@@ -379,7 +379,7 @@ def test_unreadable_directory_store_refuses_writes_without_mutation(
     client = _client(api, recorded)
     assert client.post("/client", json={"timezone": "UTC", "source": "desktop"}).status_code == 500
     assert "unavailable" in ctx.commands["tz"]("UTC")
-    assert call_tool(ctx, action="tz", zone="Asia/Tokyo")["ok"] is False
+    assert "unavailable" in ctx.commands["tz"]("Asia/Tokyo")
     assert state.path.is_dir() and state.path.stat().st_ino == inode
 
 
@@ -405,7 +405,7 @@ def test_writer_enforces_quota_and_names_each_error_cause(tmp_path):
     assert "encoding" in str(err.value)
 
 
-def test_tool_tz_refuses_when_written_store_exceeds_host_quota(env, tmp_path):
+def test_tz_command_refuses_when_written_store_exceeds_host_quota(env, tmp_path):
     ctx, _ = env()
     state = ctx.state = HostState(tmp_path)
     overhead = {
@@ -424,8 +424,8 @@ def test_tool_tz_refuses_when_written_store_exceeds_host_quota(env, tmp_path):
     state.path.write_bytes(_wire(seed))
     before = state.path.read_bytes()
     inode = state.path.stat().st_ino
-    result = call_tool(ctx, action="tz", zone="Asia/Tokyo")
-    assert result["ok"] is False and "quota" in result["error"]
+    out = ctx.commands["tz"]("Asia/Tokyo")
+    assert "unavailable" in out and "quota" in out
     assert state.path.read_bytes() == before and state.path.stat().st_ino == inode
 
 
@@ -663,7 +663,7 @@ def test_shared_writers_write_through_symlink_preserving_link_mode_and_owner(tmp
         assert not (real_dir / ".state.json.lock").exists()
 
 
-def test_fallback_shared_ledger_write_writes_through_symlink(env, tmp_path, monkeypatch):
+def test_fallback_shared_observation_write_writes_through_symlink(env, tmp_path, monkeypatch):
     ctx, _ = env()
     real_dir = tmp_path / "real"
     real_dir.mkdir()
@@ -675,18 +675,17 @@ def test_fallback_shared_ledger_write_writes_through_symlink(env, tmp_path, monk
     state.path = link
     monkeypatch.setattr(tick, "_now", lambda: T0)
     tick.register(ctx)
-    result = call_tool(ctx, action="add", kind="open", text="new")
-    assert result["ok"] is True
+    tool(ctx, "terminal", {})
     assert link.is_symlink()
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data["client:host"] == 7
     assert data["client:prior"] == "é"
-    assert data["s:s1"]["items"][0]["text"] == "new"
+    assert [o["tool"] for o in data["s:s1"]["obs"]] == ["terminal"]
     assert (tmp_path / ".state.json.lock").exists()
     assert not (real_dir / ".state.json.lock").exists()
 
 
-@pytest.mark.parametrize("op", ["tool-set", "tool-clear", "command-set", "command-clear"])
+@pytest.mark.parametrize("op", ["direct-set", "direct-clear", "command-set", "command-clear"])
 def test_time_zone_change_publishes_state_exactly_once(env, tmp_path, monkeypatch, op):
     zone = {"tz": "Asia/Tokyo", "set": T0, "until": None}
     seed = {"client:prior": "é"}
@@ -707,12 +706,12 @@ def test_time_zone_change_publishes_state_exactly_once(env, tmp_path, monkeypatc
         return real_replace(a, b)
 
     monkeypatch.setattr(os, "replace", counting)
-    if op == "tool-set":
-        result = call_tool(ctx, action="tz", zone="Asia/Tokyo")
+    if op == "direct-set":
+        result = ctx.hooks["pre_llm_call"].__self__.set_zone("Asia/Tokyo")
         assert result["ok"] is True
         expected = {**seed, "client:override": zone}
-    elif op == "tool-clear":
-        result = call_tool(ctx, action="tz", zone="home")
+    elif op == "direct-clear":
+        result = ctx.hooks["pre_llm_call"].__self__.set_zone("home")
         assert result["ok"] is True
         expected = {k: v for k, v in seed.items() if k != "client:override"}
     elif op == "command-set":
@@ -740,7 +739,7 @@ def _fallback_state(env, tmp_path, monkeypatch, seed, limit):
     return ctx, state.path
 
 
-def test_tool_tz_fallback_accepts_store_exactly_at_quota_in_one_publish(env, tmp_path, monkeypatch):
+def test_tz_fallback_accepts_store_exactly_at_quota_in_one_publish(env, tmp_path, monkeypatch):
     zone = {"tz": "Asia/Tokyo", "set": T0, "until": None}
     limit = 500
     seed = {"client:prior": ""}
@@ -758,7 +757,7 @@ def test_tool_tz_fallback_accepts_store_exactly_at_quota_in_one_publish(env, tmp
         return real_replace(a, b)
 
     monkeypatch.setattr(os, "replace", counting)
-    result = call_tool(ctx, action="tz", zone="Asia/Tokyo")
+    result = ctx.hooks["pre_llm_call"].__self__.set_zone("Asia/Tokyo")
     assert result["ok"] is True
     final = path.read_bytes()
     assert final == _wire({**seed, "client:override": zone})
@@ -766,7 +765,7 @@ def test_tool_tz_fallback_accepts_store_exactly_at_quota_in_one_publish(env, tmp
     assert "s:s1" not in json.loads(final.decode("utf-8"))
 
 
-def test_tool_tz_fallback_quota_refusal_leaves_bytes_and_inode_unchanged(env, tmp_path, monkeypatch):
+def test_tz_fallback_quota_refusal_leaves_bytes_and_inode_unchanged(env, tmp_path, monkeypatch):
     zone = {"tz": "Asia/Tokyo", "set": T0, "until": None}
     limit = 500
     seed = {"client:prior": ""}
@@ -776,63 +775,47 @@ def test_tool_tz_fallback_quota_refusal_leaves_bytes_and_inode_unchanged(env, tm
     ctx, path = _fallback_state(env, tmp_path, monkeypatch, seed, limit)
     before = path.read_bytes()
     inode = path.stat().st_ino
-    result = call_tool(ctx, action="tz", zone="Asia/Tokyo")
-    assert result["ok"] is False and "quota" in result["error"]
+    out = ctx.commands["tz"]("Asia/Tokyo")
+    assert "unavailable" in out and "quota" in out
     assert path.read_bytes() == before and path.stat().st_ino == inode
 
 
-def test_fallback_ledger_rewrite_never_moves_store_from_within_to_over_quota(
+def test_fallback_observation_write_never_moves_store_from_within_to_over_quota(
     env, tmp_path, monkeypatch,
 ):
     seed = {"client:prior": ""}
-    ids = {**seed, "ids:next": 2, "ids:seeded": True}
-    child = {"last": None, "obs": [], "items": [
-        {"id": 1, "kind": "open", "text": "new", "t": T0}], "compacted": False, "touched": T0}
-    after_ids_len = len(_wire(ids))
-    final_len = len(_wire({**ids, "s:s1": child}))
-    assert final_len > after_ids_len + 50
-    limit = after_ids_len + 10
-    ctx, path = _fallback_state(env, tmp_path, monkeypatch, seed, limit)
-    result = call_tool(ctx, action="add", kind="open", text="new")
-    assert result["ok"] is False and "quota" in result["error"]
-    after = path.read_bytes()
-    assert len(after) <= limit
-    assert after == _wire(ids)
-    assert "s:s1" not in json.loads(after.decode("utf-8"))
-
-
-def test_fallback_add_refuses_without_publishing_when_first_write_exceeds_quota(
-    env, tmp_path, monkeypatch,
-):
-    seed = {"client:prior": "x" * 10}
-    ids = {**seed, "ids:next": 2, "ids:seeded": True}
-    limit = len(_wire(ids)) - 1
+    child = {"last": None, "obs": [{"t": T0, "tool": "terminal", "status": "ok"}],
+             "compacted": False, "touched": T0}
+    seed_len = len(_wire(seed))
+    final_len = len(_wire({**seed, "s:s1": child}))
+    assert final_len > seed_len + 50
+    limit = seed_len + 10
     ctx, path = _fallback_state(env, tmp_path, monkeypatch, seed, limit)
     before = path.read_bytes()
     inode = path.stat().st_ino
-    assert len(before) <= limit
-    result = call_tool(ctx, action="add", kind="open", text="new")
-    assert result["ok"] is False and "quota" in result["error"]
-    assert path.read_bytes() == before and path.stat().st_ino == inode
+    tool(ctx, "terminal", {})
+    after = path.read_bytes()
+    assert len(after) <= limit
+    assert after == before == _wire(seed) and path.stat().st_ino == inode
+    assert "s:s1" not in json.loads(after.decode("utf-8"))
 
 
-def test_fallback_ledger_write_keeps_working_for_already_over_quota_store(
+def test_fallback_observation_write_keeps_working_for_already_over_quota_store(
     env, tmp_path, monkeypatch,
 ):
     seed = {"client:prior": "x" * 400}
     limit = 100
     ctx, path = _fallback_state(env, tmp_path, monkeypatch, seed, limit)
     assert path.stat().st_size > limit
-    result = call_tool(ctx, action="add", kind="open", text="over")
-    assert result["ok"] is True
+    tool(ctx, "terminal", {})
     data = json.loads(path.read_bytes().decode("utf-8"))
-    assert data["s:s1"]["items"][0]["text"] == "over"
+    assert [o["tool"] for o in data["s:s1"]["obs"]] == ["terminal"]
     assert len(path.read_bytes()) > limit
 
 
-def test_tool_tz_has_no_second_lock_acquisition_after_commit(env, tmp_path, monkeypatch):
+def test_tz_has_no_second_lock_acquisition_after_commit(env, tmp_path, monkeypatch):
     """A host holder that takes the lock right after the override commits cannot
-    turn the tool into ok=false after the commit (the old fallback double save)."""
+    turn the zone change into a failure after the commit (the old fallback double save)."""
     import fcntl
 
     ctx, _ = env()
@@ -865,7 +848,7 @@ def test_tool_tz_has_no_second_lock_acquisition_after_commit(env, tmp_path, monk
 
     monkeypatch.setattr(tick, "_set_state_key", publish_then_contend)
     try:
-        result = call_tool(ctx, action="tz", zone="Asia/Tokyo")
+        result = ctx.hooks["pre_llm_call"].__self__.set_zone("Asia/Tokyo")
     finally:
         release.set()
         for holder in holders:
@@ -875,8 +858,8 @@ def test_tool_tz_has_no_second_lock_acquisition_after_commit(env, tmp_path, monk
 
 
 @pytest.mark.parametrize("op", ["set", "clear"])
-def test_per_session_tool_tz_commits_when_session_save_fails(env, tmp_path, monkeypatch, op):
-    """Per-session tool tz must not report failure after the override publishes.
+def test_per_session_tz_commits_when_session_save_fails(env, tmp_path, monkeypatch, op):
+    """Per-session tz must not report failure after the override publishes.
 
     A read-only sessions directory (0500) fails the session-file save. The time
     zone change is a shared-store commit and must succeed without that save.
@@ -896,14 +879,14 @@ def test_per_session_tool_tz_commits_when_session_save_fails(env, tmp_path, monk
         raise PermissionError("simulated read-only sessions directory (0500)")
 
     monkeypatch.setattr(tick.SessionFiles, "set", refuse)
-    result = call_tool(ctx, action="tz", zone="Asia/Tokyo" if op == "set" else "home")
+    result = ctx.hooks["pre_llm_call"].__self__.set_zone("Asia/Tokyo" if op == "set" else "home")
     assert result["ok"] is True, result
     stored = json.loads(path.read_text(encoding="utf-8"))
     if op == "set":
         assert stored["client:override"] == zone
     else:
         assert "client:override" not in stored
-    assert not files.path("s:s1").exists(), "tool tz must not require a session file"
+    assert not files.path("s:s1").exists(), "tz must not require a session file"
 
 
 def test_dashboard_lock_timeout_on_post_client_returns_503_without_writing(

@@ -6,13 +6,15 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_read_or_refuse import _ITEM
-from test_tick import T0, DirState, FileState, _ledger, _rec, call_tool, tick, turn
+from test_tick import T0, DirState, FileState, _ledger, _rec, tick, tool, turn
 from tick_under_test import migration
+
+# Legacy manual data is opaque to the writers: they must carry it through unchanged.
+_ITEM = {"id": 1, "kind": "open", "text": "recover me", "t": T0 - 60}
 
 
 @pytest.mark.parametrize("sid", ["parent", "parent/raw"], ids=["s", "h"])
-@pytest.mark.parametrize("writer", ["session", "session-surrogate", "gc", "add", "add-seeded", "compact"])
+@pytest.mark.parametrize("writer", ["session", "session-surrogate", "gc", "observe", "compact"])
 @pytest.mark.parametrize("client_mode", ["escaped", "utf8", "duplicate"])
 def test_shared_writer_preserves_client_values(env, tmp_path, sid, writer, client_mode):
     ctx, clock = env()
@@ -26,15 +28,13 @@ def test_shared_writer_preserves_client_values(env, tmp_path, sid, writer, clien
     # UTF-8 for ordinary text and an escape for each lone surrogate.
     ascii_client = client_mode == "escaped"
     session = writer.startswith("session")
-    adding = writer.startswith("add")
-    items = [] if adding else [_ITEM]
+    observing = writer == "observe"
+    items = [_ITEM]
     if writer == "session-surrogate":
         items = [{**_ITEM, "text": "\udfff"}]
     store = {key: _rec(T0 - 40 * 86400 if writer == "gc" else T0,
                        items=items),
              **client, "client:device": None}
-    if writer == "add-seeded":
-        store.update({"ids:next": 4, "ids:seeded": True})
     raw = json.dumps(store, ensure_ascii=ascii_client).replace("\udfff", "\\udfff").encode()
     if client_mode == "duplicate":
         raw = raw[:-1] + b', "client:foreign": null}'
@@ -62,13 +62,7 @@ def test_shared_writer_preserves_client_values(env, tmp_path, sid, writer, clien
     elif writer == "gc":
         plugin._gc()
     else:
-        result = call_tool(ctx, sid=sid, action="add", kind="open", text="new")
-        if client_mode == "duplicate":
-            assert not result["ok"] and "duplicate JSON key" in result["error"]
-        else:
-            allocated = 4 if writer == "add-seeded" else 1
-            assert result == {"ok": True, "id": allocated}, (
-                "fallback allocation could not save next ID and seed marker")
+        tool(ctx, "terminal", {}, sid=sid)
 
     stored = state.path.read_bytes()
     if client_mode == "duplicate":
@@ -80,9 +74,10 @@ def test_shared_writer_preserves_client_values(env, tmp_path, sid, writer, clien
         assert disk[key]["last"] == clock.t
     elif writer == "gc":
         assert key not in disk, "fallback GC did not retire the expired ledger"
-    elif adding:
-        assert disk["ids:next"] == allocated + 1 and disk["ids:seeded"] is True
-        assert disk[key]["items"] == [{"id": allocated, "kind": "open", "text": "new", "t": T0}]
+    elif observing:
+        assert [o["tool"] for o in disk[key]["obs"]] == ["terminal"], (
+            "fallback observation could not be saved")
+        assert disk[key]["items"] == items
     else:
         assert key not in disk, "compaction did not remove the verified legacy copy"
         assert (ledger.files.dir / migration.LEGACY_COMPACTED).is_file()
@@ -147,7 +142,7 @@ if mode == "unsupported":
     fcntl.flock = unsupported
 try:
     with locked_store(path, wait=0) as store:
-        store["ids:next"] = 2
+        store["client:probe"] = 2
         plugin._write_json(path, store, sync=True)
 except Exception as exc:
     print(type(exc).__name__ + ": " + str(exc))

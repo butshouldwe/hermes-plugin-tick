@@ -22,8 +22,8 @@ from test_tick import (
     _dir_ctx,
     _ledger,
     _rec,
-    call_tool,
     tick,
+    tool,
     turn,
 )
 
@@ -115,7 +115,7 @@ def test_compaction_waits_for_host_state_writer(monkeypatch, tmp_path):
     assert state._all() == kept
 
 
-def test_migration_copies_live_sessions_and_the_id_counter(monkeypatch, tmp_path):
+def test_migration_copies_live_sessions(monkeypatch, tmp_path):
     legacy = {
         "s:live": _rec(T0 - HOUR, last=T0 - 2 * HOUR,
                        items=[{"id": 7, "kind": "open", "text": "carry me", "done": False, "t": T0 - HOUR}]),
@@ -128,17 +128,19 @@ def test_migration_copies_live_sessions_and_the_id_counter(monkeypatch, tmp_path
     assert files.get("s:live")["items"][0]["text"] == "carry me"
     assert files.get("s:old") is None  # expired records are not carried
     assert "last message 2h00m ago" in turn(ctx, sid="live")
-    assert call_tool(ctx, sid="live", action="add", kind="open", text="next")["id"] == 8
 
 
 def test_migration_runs_once_and_never_overwrites_a_newer_record(monkeypatch, tmp_path):
     legacy = {"s:live": _rec(T0 - HOUR, items=[{"id": 1, "kind": "open", "text": "old", "done": False, "t": T0}])}
     ctx, _ = _dir_ctx(monkeypatch, tmp_path, legacy)
-    call_tool(ctx, sid="live", action="add", kind="open", text="after")
+    tool(ctx, "terminal", {"command": "after"}, sid="live")  # a newer session write
     files = _ledger(ctx).files
+    newer = files.get("s:live")
+    assert [i["text"] for i in newer["items"]] == ["old"]
+    assert [o["tool"] for o in newer["obs"]] == ["terminal"]
     os.unlink(files.dir / migration.MIGRATED)  # force a second migration pass
     tick.register(ctx)
-    assert [i["text"] for i in files.get("s:live")["items"]] == ["old", "after"]
+    assert files.get("s:live") == newer
     assert (files.dir / migration.MIGRATED).exists()
 
 
@@ -163,18 +165,19 @@ def test_a_failed_migration_never_loses_a_legacy_ledger(monkeypatch, tmp_path):
     assert not (files.dir / migration.MIGRATED).exists()  # incomplete: retried next start
     failed = calls[0]
     sid = failed[2:]
-    call_tool(ctx, sid=sid, action="add", kind="open", text="new")  # writes before the retry
-    texts = [i["text"] for i in files.get(failed)["items"]]
-    assert texts == [f"{sid}-item", "new"]
+    tool(ctx, "terminal", {"command": "new"}, sid=sid)  # writes before the retry
+    record = files.get(failed)
+    assert [i["text"] for i in record["items"]] == [f"{sid}-item"]
+    assert [o["tool"] for o in record["obs"]] == ["terminal"]
     tick.register(ctx)  # the retry completes and keeps both records whole
     assert (files.dir / migration.MIGRATED).exists()
-    assert [i["text"] for i in files.get(failed)["items"]] == [f"{sid}-item", "new"]
+    assert files.get(failed) == record
     assert {"s:a", "s:b"} <= {k for k in ("s:a", "s:b") if files.get(k)}
 
 
 @pytest.mark.parametrize("touched", [False, float("nan"), None])
-@pytest.mark.parametrize("first", ["list", "add"])
-def test_unknown_age_survives_first_tool_call_and_retry(monkeypatch, tmp_path, touched, first):
+@pytest.mark.parametrize("first", ["turn", "observe"])
+def test_unknown_age_survives_first_write_and_retry(monkeypatch, tmp_path, touched, first):
     cutoff = T0 - 30 * 86400
     old = {"id": 1, "kind": "open", "text": "old", "t": T0 - HOUR}
     legacy = {
@@ -197,15 +200,18 @@ def test_unknown_age_survives_first_tool_call_and_retry(monkeypatch, tmp_path, t
     assert not marker.exists()
     with pytest.raises(ValueError, match="legacy session record must be a JSON object"):
         _ledger(ctx).migration.legacy_record("s:invalid")
-    # Even list saves a session file, so each action must be the first call.
-    if first == "list":
-        assert call_tool(ctx, sid="pending", action="list") == {"ok": True, "items": [old]}
+    # Either write saves a session file, so each one must be the first call.
+    if first == "turn":
+        assert "[tick] now" in turn(ctx, sid="pending")
     else:
-        assert call_tool(ctx, sid="pending", action="add", kind="open", text="new")["ok"]
+        tool(ctx, "terminal", {"command": "new"}, sid="pending")
     newer = files.get("s:pending")
-    assert [i["text"] for i in newer["items"]] == (["old"] if first == "list" else ["old", "new"])
-    assert call_tool(ctx, sid="boundary", action="list")["items"] == legacy["s:boundary"]["items"]
-    assert call_tool(ctx, sid="expired", action="list")["items"] == []
+    assert newer["items"] == [old]
+    assert [o["tool"] for o in newer["obs"]] == ([] if first == "turn" else ["terminal"])
+    turn(ctx, sid="boundary")
+    assert files.get("s:boundary")["items"] == legacy["s:boundary"]["items"]
+    turn(ctx, sid="expired")
+    assert files.get("s:expired").get("items", []) == []
     assert not marker.exists()
     ctx.state.set("s:invalid", None)  # Repair it as an explicit tombstone.
     tick.register(ctx)
@@ -240,7 +246,8 @@ def _closed_during_migration(monkeypatch, tmp_path, sid, touched):
     }
     ctx, clock, files = _partial_upgrade(monkeypatch, tmp_path, legacy)
     assert files.get(key)["items"] == [old]
-    assert call_tool(ctx, sid=sid, action="done", id=1) == {"ok": True, "id": 1}
+    # The closed ledger is a newer session file stored with a close time.
+    files.set(key, _rec(clock.t, last=T0, items=[dict(old, done=clock.t)]))
     assert files.get(key)["items"][0]["done"] == clock.t
     clock.t += 31 * 86400
     return ctx, clock, files, legacy
@@ -266,13 +273,15 @@ def test_gc_never_reopens_closed_work(monkeypatch, tmp_path, sid, touched, first
         tick.register(ctx)  # even list would save a new file and mask a bad retry
         assert files.get(key) is None
         assert ctx.state._all()[key]["items"] == legacy[key]["items"]
-    assert call_tool(ctx, sid=sid, action="list") == {"ok": True, "items": []}
-    assert call_tool(ctx, sid=sid, action="add", kind="open", text="fresh")["ok"]
+    assert "[tick] now" in turn(ctx, sid=sid)
+    assert files.get(key).get("items", []) == []
+    tool(ctx, "terminal", {"command": "fresh"}, sid=sid)
     if first == "fallback":
         tick.register(ctx)
     assert json.loads(marker.read_text())["copied"] == 1
     assert files.get("s:retry") == legacy["s:retry"]
-    assert [i["text"] for i in files.get(key)["items"]] == ["fresh"]
+    assert files.get(key).get("items", []) == []
+    assert [o["tool"] for o in files.get(key)["obs"]] == ["terminal"]
     clock.t += 31 * 86400
     turn(ctx, sid="trigger")
     assert not path.exists()  # normal deletion resumes once the upgrade is done
@@ -305,20 +314,20 @@ def test_failed_retirement_keeps_the_newer_file(monkeypatch, tmp_path):
     clock.t += 6 * HOUR
     plugin._gc()  # the original instance must notice completion too
     assert not path.exists()
-    assert call_tool(ctx, sid="plain", action="list")["items"] == []
+    assert _ledger(ctx).load("plain").get("items", []) == []
 
 
 def test_retirement_never_proves_a_legacy_copy(monkeypatch, tmp_path):
     legacy = {"s:child": _rec(None), "s:retry": _rec(None)}
     ctx, clock, files = _partial_upgrade(monkeypatch, tmp_path, legacy)
-    assert call_tool(ctx, sid="child", action="list")["items"] == []
+    turn(ctx, sid="child")
+    assert _ledger(ctx).load("child").get("items", []) == []
     clock.t += 31 * 86400
-    assert call_tool(ctx, sid="parent", action="add", kind="check",
-                     text="first check", after_minutes=0)["ok"]
+    tool(ctx, "web_first_check", {"url": "https://example.test"}, sid="parent")
     turn(ctx, sid="parent")
     assert files.document("s:child") == {"key": "s:child", "retired": True}
     prompt = turn(ctx, sid="child", parent="parent")
-    assert "new session" in prompt and "first check" not in prompt
+    assert "new session" in prompt and "web_first_check" not in prompt
 
     # After a second expiry the tombstone is still not a verified copy.
     clock.t += 31 * 86400
@@ -333,10 +342,10 @@ def test_retirement_never_proves_a_legacy_copy(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("source", ["absent", "empty", "client"])
-def test_gc_bounds_retirements_before_migration_with_ledger_off(monkeypatch, tmp_path, source):
+def test_gc_bounds_retirements_before_migration(monkeypatch, tmp_path, source):
     clock = Clock(T0)
     monkeypatch.setattr(tick, "_now", clock)
-    ctx = FakeCtx({"ledger": False, "timezone": "UTC", "client_timezone": False})
+    ctx = FakeCtx({"timezone": "UTC", "client_timezone": False})
     state = DirState(tmp_path)
     ctx.state = state
     if source == "absent":
@@ -395,19 +404,17 @@ def test_gc_bounds_retirements_before_migration_with_ledger_off(monkeypatch, tmp
     assert list(files.dir.glob("*.json")) == [files.path("s:active2")]
     assert not (files.dir / migration.MIGRATED).exists()
     assert not (files.dir / migration.LEGACY_COMPACTED).exists()
-    assert not (tmp_path / "ids.json").exists()
-    assert not (tmp_path / "ids.seeded").exists()
     assert state.sets == 0
     assert (state.path.read_bytes() if state.path.exists() else None) == before
 
 
 @pytest.mark.parametrize("source", ["partial", "broken", "non-object", "unreadable"])
-def test_gc_protects_pending_upgrade_with_ledger_off(monkeypatch, tmp_path, source):
+def test_gc_protects_pending_upgrade(monkeypatch, tmp_path, source):
     ctx, clock, files, legacy = _closed_during_migration(
         monkeypatch, tmp_path, "a/b", None
     )
     key = tick._key("a/b")
-    ctx.settings.update(ledger=False, client_timezone=False)
+    ctx.settings.update(client_timezone=False)
     # An existing trigger can run GC even when a new session cannot read state.
     files.set("s:trigger", _rec(clock.t - HOUR))
     if source == "unreadable":
@@ -435,11 +442,14 @@ def test_gc_protects_pending_upgrade_with_ledger_off(monkeypatch, tmp_path, sour
     assert not (files.dir / migration.MIGRATED).exists()
     ctx.state.path = path
     ctx.state.path.write_text(json.dumps(legacy))
-    ctx.settings["ledger"] = True
+    ctx.settings["client_timezone"] = True
     tick.register(ctx)
     assert files.get("s:retry") == legacy["s:retry"]
-    assert call_tool(ctx, sid="a/b", action="list") == {"ok": True, "items": []}
-    assert call_tool(ctx, sid="a/b", action="add", kind="open", text="new")["id"] == 3
+    assert "[tick] now" in turn(ctx, sid="a/b")
+    # Only the stored closed row remains: nothing reopened from the legacy source.
+    assert all(i.get("done") for i in files.get(key).get("items", []))
+    tool(ctx, "terminal", {"command": "new"}, sid="a/b")
+    assert [o["tool"] for o in files.get(key)["obs"]] == ["terminal"]
 
 
 def test_register_copies_unknown_age_and_later_live_records_once(monkeypatch, tmp_path):
@@ -486,13 +496,12 @@ def test_a_non_finite_legacy_value_does_not_stop_migration(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize("sid,bad", [("plain", [1]), ("raw/path", 7)], ids=["list", "int"])
-def test_malformed_legacy_session_retries_at_restart_with_ledger_off(monkeypatch, tmp_path, sid, bad):
+def test_malformed_legacy_session_retries_at_restart(monkeypatch, tmp_path, sid, bad):
     key = tick._key(sid)
     healthy = _rec(T0)
     files = tick.SessionFiles(tmp_path / "plugin-data")
     files.set("s:newer", healthy)
-    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {key: bad, "s:healthy": healthy, "s:newer": bad},
-                      settings={"ledger": False})
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {key: bad, "s:healthy": healthy, "s:newer": bad})
     marker = files.dir / migration.MIGRATED
     assert files.get("s:healthy") == healthy
     assert ctx.state.get(key) == bad
@@ -513,8 +522,7 @@ def test_malformed_legacy_session_is_not_replaced_during_pending_migration(monke
     files = tick.SessionFiles(tmp_path / "plugin-data")
     files.set("s:blocked", _rec(T0))
     files.path("s:blocked").write_text("{")
-    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {"s:damaged": bad, "s:blocked": _rec(T0)},
-                      settings={"ledger": False})
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {"s:damaged": bad, "s:blocked": _rec(T0)})
     assert not (files.dir / migration.MIGRATED).exists()
 
     assert "[tick] now " in turn(ctx, sid="damaged")
@@ -551,7 +559,7 @@ class StrictHostState(DirState):
 @pytest.mark.parametrize("sid", ["plain", "raw/path"], ids=["s", "h"])
 def test_legacy_surrogate_row_leaves_store_and_host_tz_write_succeeds(monkeypatch, tmp_path, sid):
     monkeypatch.setattr(tick, "_now", Clock(T0))
-    ctx = FakeCtx({"timezone": "America/New_York", "ledger": True})
+    ctx = FakeCtx({"timezone": "America/New_York"})
     state = ctx.state = StrictHostState(tmp_path)
     key = tick._key(sid)
     record = _rec(T0, items=[{"id": 1, "kind": "open", "text": "legacy \ud800", "t": T0 - 60}])
@@ -562,8 +570,8 @@ def test_legacy_surrogate_row_leaves_store_and_host_tz_write_succeeds(monkeypatc
     assert b"\\ud800" in files.path(key).read_bytes()
     assert state._all() == {}, "compaction kept the verified surrogate source"
     assert (files.dir / migration.LEGACY_COMPACTED).is_file()
-    result = call_tool(ctx, action="tz", zone="Asia/Tokyo")
-    assert result["ok"] is True, result
+    result = ctx.commands["tz"]("Asia/Tokyo")
+    assert "Asia/Tokyo" in result and "(override)" in result, result
     assert state._all()["client:override"]["tz"] == "Asia/Tokyo"
 
 

@@ -95,20 +95,16 @@ def tool(ctx, name, args, sid="s1", status="ok", result="{}"):
     )
 
 
-def call_tool(ctx, sid="s1", **args):
-    handler = ctx.tools["tick"][2]
-    return json.loads(handler(args, session_id=sid))
-
-
 # --- registration and manifest -------------------------------------------------
 
 
-def test_registers_declared_hooks_and_tool(env):
+def test_registers_declared_hooks_without_a_tool(env):
     ctx, _ = env()
     manifest = (ROOT / "plugin.yaml").read_text()
     for hook in ctx.hooks:
         assert f"- {hook}" in manifest
-    assert "- tick" in manifest
+    assert ctx.tools == {}
+    assert "provides_tools:" not in manifest
     assert set(ctx.hooks) == {"pre_llm_call", "post_tool_call", "pre_auxiliary_call"}
 
 
@@ -312,16 +308,8 @@ def test_observations_are_capped(env):
     assert "cmd0" not in text and "cmd5" in text and "cmd3" in text
 
 
-def test_tick_tool_calls_are_not_observations(env):
-    ctx, clock = env({"observe": ["*"]})
-    turn(ctx)
-    tool(ctx, "tick", {"action": "list"})
-    clock.t += 3 * HOUR
-    assert "Observed" not in turn(ctx)
-
-
 @pytest.mark.parametrize("ledger", [None, False, True], ids=["unset", "false", "true"])
-def test_ledger_setting_only_controls_manual_items_and_tool(monkeypatch, tmp_path, caplog, ledger):
+def test_legacy_ledger_setting_does_not_change_observations(monkeypatch, tmp_path, caplog, ledger):
     settings = {"max_observations": 2}
     if ledger is not None:
         settings["ledger"] = ledger
@@ -331,11 +319,10 @@ def test_ledger_setting_only_controls_manual_items_and_tool(monkeypatch, tmp_pat
              _item(3, "open", "stored closed task", done=True)]
     legacy = {"s:s1": _rec(before, items=items)}
     ctx, clock = _dir_ctx(monkeypatch, tmp_path, legacy, now=before,
-                          manual_default=False, settings=settings)
+                          settings=settings)
     store = _ledger(ctx).files
     assert store.get("s:s1") == legacy["s:s1"], "enabled registration must migrate"
-    assert "tick" in ctx.tools, "validator requires the tool to register"
-    assert ctx.tools["tick"][3]["check_fn"]() is (ledger is True)
+    assert ctx.tools == {}
     assert "tz" in ctx.commands
 
     for tool_name in ("terminal", "web_search", "browser_click"):
@@ -356,24 +343,14 @@ def test_ledger_setting_only_controls_manual_items_and_tool(monkeypatch, tmp_pat
     assert "Observed before this point" in text and "browser_click" in text and "web_search" in text
     assert "observations dropped (storage limit): 1" in text
     assert "private argument marker" not in text and "stored closed task" not in text
-    if ledger is True:
-        assert "Ledger (open)" in text and "stored open task" in text
-        assert "Due checks" in text and "stored due task" in text
-        assert "stored open items:" not in text
-    else:
-        assert text.splitlines().count("[tick] stored open items: 2") == 1
-        for hidden in ("Ledger (open)", "Due checks", "stored open task", "stored due task"):
-            assert hidden not in text
-    warnings = [r.message for r in caplog.records if "deprecated" in r.message]
+    for hidden in ("Ledger (open)", "Due checks", "stored open task", "stored due task",
+                   "stored open items:"):
+        assert hidden not in text
+    warnings = [r.message for r in caplog.records if "removed" in r.message]
     assert len(warnings) == int(ledger is True)
     if warnings:
         assert "0.5.0" in warnings[0]
-    assert "deprecated" not in text and "0.5.0" not in text
-
-
-def test_manual_opt_in_requires_a_boolean(monkeypatch, tmp_path):
-    ctx, _ = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": "false"})
-    assert ctx.tools["tick"][3]["check_fn"]() is False
+    assert "removed" not in text and "0.5.0" not in text
 
 
 @pytest.mark.parametrize("ledger", [False, True])
@@ -381,21 +358,6 @@ def test_empty_observe_records_nothing(monkeypatch, tmp_path, ledger):
     ctx, _ = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": ledger, "observe": []})
     tool(ctx, "terminal", {"command": "not stored"})
     assert not _ledger(ctx).files.path("s:s1").exists()
-
-
-def test_manual_handler_refuses_while_off_without_writing(monkeypatch, tmp_path):
-    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {"s:s1": _rec(T0)}, settings={"ledger": False})
-
-    def snapshot():
-        return {path.relative_to(tmp_path): path.read_bytes()
-                for path in tmp_path.rglob("*") if path.is_file()}
-
-    before = snapshot()
-    for args in ({"action": "add", "kind": "open", "text": "must not write"},
-                 {"action": "done", "id": 1}, {"action": "list"},
-                 {"action": "tz", "zone": "Europe/Paris"}):
-        assert call_tool(ctx, **args)["ok"] is False
-    assert snapshot() == before
 
 
 def test_master_switch_stops_migration_and_hooks(monkeypatch, tmp_path, caplog):
@@ -410,21 +372,22 @@ def test_master_switch_stops_migration_and_hooks(monkeypatch, tmp_path, caplog):
     assert not any("deprecated" in r.message for r in caplog.records)
 
 
-def test_disabled_manual_items_survive_a_turn_and_respect_ttl(monkeypatch, tmp_path):
+def test_old_manual_items_survive_a_turn_and_respect_ttl(monkeypatch, tmp_path):
     items = [_item(1, "open", "keep open"), _item(2, "open", "keep closed", done=True)]
-    ctx, clock = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": False, "max_items": 1})
+    ctx, clock = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": False})
     store = _ledger(ctx).files
     store.set("s:s1", _rec(T0, items=items))
     store.set("s:idle", _rec(T0 - 29 * 86400, items=[_item(3, "open", "idle")]))
     clock.t += 2 * 86400
     text = turn(ctx)
-    assert "[tick] stored open items: 1" in text and "keep open" not in text
+    assert "stored open items:" not in text and "keep open" not in text
     assert store.get("s:s1")["items"] == items
     assert not store.path("s:idle").exists()
     ctx.settings["ledger"] = True
     tick.register(ctx)
     clock.t += 2 * HOUR
-    assert "keep open" in turn(ctx)
+    assert "keep open" not in turn(ctx)
+    assert store.get("s:s1")["items"] == items
 
 
 def test_invalid_manual_collection_does_not_stop_observation_replay(monkeypatch, tmp_path):
@@ -434,64 +397,17 @@ def test_invalid_manual_collection_does_not_stop_observation_replay(monkeypatch,
     store.set("s:s1", _rec(before, items=True,
                           obs=[{"t": before, "tool": "web_good", "status": "ok"}]))
     text = turn(ctx)
-    assert "[tick] stored open items: unknown" in text and "web_good" in text
+    assert "stored open items:" not in text and "web_good" in text
     assert store.get("s:s1")["items"] is True
-
-
-# --- ledger: commitments (tick tool) ---------------------------------------------
-
-
-def test_tick_tool_adds_and_lists_items(env):
-    ctx, _ = env()
-    r = call_tool(ctx, action="add", kind="decision", text="Use tick as the plugin name")
-    assert r["ok"] and r["id"] == 1
-    items = call_tool(ctx, action="list")["items"]
-    assert items[0]["text"] == "Use tick as the plugin name"
-
-
-def test_open_items_shown_after_stale_gap_and_done_items_hidden(env):
-    ctx, clock = env()
-    turn(ctx)
-    call_tool(ctx, action="add", kind="open", text="review verdict on PR 3")
-    call_tool(ctx, action="add", kind="open", text="already closed thing")
-    call_tool(ctx, action="done", id=2)
-    clock.t += 3 * HOUR
-    text = turn(ctx)
-    assert "review verdict on PR 3" in text
-    assert "already closed thing" not in text
-
-
-def test_due_check_surfaces_even_without_stale_gap(env):
-    ctx, clock = env()
-    turn(ctx)
-    call_tool(ctx, action="add", kind="check", text="PR 19 CI", after_minutes=10)
-    clock.t += 5 * MIN
-    assert "PR 19 CI" not in turn(ctx)
-    clock.t += 6 * MIN
-    text = turn(ctx)
-    assert "Due" in text and "PR 19 CI" in text
-
-
-def test_tool_rejects_bad_input_with_message(env):
-    ctx, _ = env()
-    assert call_tool(ctx, action="add", kind="nope", text="x")["ok"] is False
-    assert call_tool(ctx, action="add", kind="open", text="")["ok"] is False
-    assert call_tool(ctx, action="done", id=99)["ok"] is False
-    assert call_tool(ctx, action="explode")["ok"] is False
-
-
-def test_tool_schema_lists_actions_and_kinds(env):
-    ctx, _ = env()
-    schema = ctx.tools["tick"][1]
-    props = schema["parameters"]["properties"]
-    assert set(props["action"]["enum"]) == {"add", "done", "list", "tz"}
-    assert set(props["kind"]["enum"]) == {"decision", "open", "check"}
 
 
 def test_sessions_are_isolated(env):
     ctx, _ = env()
-    call_tool(ctx, sid="a", action="add", kind="open", text="only in a")
-    assert call_tool(ctx, sid="b", action="list")["items"] == []
+    tool(ctx, "mcp_observed_in_a", {}, sid="a")
+    ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="b")
+    assert "mcp_observed_in_a" not in turn(ctx, sid="b")
+    assert ctx.state.get("s:b")["obs"] == []
+    assert [o["tool"] for o in ctx.state.get("s:a")["obs"]] == ["mcp_observed_in_a"]
 
 
 # --- compaction re-grounding ---------------------------------------------------
@@ -501,15 +417,14 @@ def test_sessions_are_isolated(env):
 def test_compaction_triggers_reconcile_on_next_turn_only(monkeypatch, tmp_path, ledger):
     settings = {} if ledger is None else {"ledger": ledger}
     legacy = {"s:s1": _rec(T0, items=[_item(1, "decision", "Ship v0.1 first")])}
-    ctx, clock = _dir_ctx(monkeypatch, tmp_path, legacy, manual_default=False, settings=settings)
+    ctx, clock = _dir_ctx(monkeypatch, tmp_path, legacy, settings=settings)
     turn(ctx)
     tool(ctx, "mcp_before_compaction", {"command": "private argument"})
     ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="s1")
     clock.t += MIN
     text = turn(ctx)
     assert "reconcile: context was compacted" in text and "mcp_before_compaction" in text
-    assert ("Ship v0.1 first" in text) is (ledger is True)
-    assert ("stored open items: 1" in text) is (ledger is not True)
+    assert "Ship v0.1 first" not in text and "stored open items:" not in text
     assert "private argument" not in text
     clock.t += MIN
     afterward = turn(ctx)
@@ -520,10 +435,11 @@ def test_compaction_triggers_reconcile_on_next_turn_only(monkeypatch, tmp_path, 
 def test_other_aux_tasks_do_not_trigger_reconcile(env):
     ctx, clock = env()
     turn(ctx)
-    call_tool(ctx, action="add", kind="decision", text="Ship v0.1 first")
+    tool(ctx, "mcp_before_title", {})
     ctx.hooks["pre_auxiliary_call"](aux_task="title_generation", session_id="s1")
     clock.t += 1 * MIN
-    assert "Ship v0.1 first" not in turn(ctx)
+    text = turn(ctx)
+    assert "reconcile:" not in text and "mcp_before_title" not in text
 
 
 # --- fail-open ----------------------------------------------------------------
@@ -540,7 +456,6 @@ def test_hooks_fail_open_on_broken_state(env):
     assert turn(ctx) is not None
     tool(ctx, "terminal", {"command": "ls"})
     ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="s1")
-    assert call_tool(ctx, action="list")["ok"] is False
 
 
 def test_odd_session_ids_are_stored_safely(env):
@@ -580,7 +495,7 @@ class RacyState(FakeState):
         return snap
 
 
-def test_concurrent_observations_and_adds_all_survive(env):
+def test_concurrent_observations_all_survive(env):
     import threading
 
     ctx, _ = env({"observation_details": True})
@@ -589,8 +504,8 @@ def test_concurrent_observations_and_adds_all_survive(env):
     jobs = [
         lambda: tool(ctx, "terminal", {"command": "one"}),
         lambda: tool(ctx, "terminal", {"command": "two"}),
-        lambda: call_tool(ctx, action="add", kind="open", text="A"),
-        lambda: call_tool(ctx, action="add", kind="open", text="B"),
+        lambda: tool(ctx, "terminal", {"command": "three"}),
+        lambda: tool(ctx, "terminal", {"command": "four"}),
     ]
     threads = [threading.Thread(target=j) for j in jobs]
     for t in threads:
@@ -598,25 +513,21 @@ def test_concurrent_observations_and_adds_all_survive(env):
     for t in threads:
         t.join()
     data = ctx.state.data["s:s1"]
-    assert sorted(o["what"] for o in data["obs"]) == ["one", "two"]
-    assert sorted(i["text"] for i in data["items"]) == ["A", "B"]
-    assert sorted(i["id"] for i in data["items"]) == [1, 2]
+    assert sorted(o["what"] for o in data["obs"]) == ["four", "one", "three", "two"]
 
 
 def test_child_keeps_own_entries_written_before_first_turn(env):
     ctx, clock = env({"observation_details": True})
     turn(ctx, sid="old")
-    call_tool(ctx, sid="old", action="add", kind="open", text="parent item")
+    tool(ctx, "terminal", {"command": "parent obs"}, sid="old")
     ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="old")
     tool(ctx, "terminal", {"command": "child obs"}, sid="new")
-    call_tool(ctx, sid="new", action="add", kind="check", text="child check", after_minutes=0)
+    tool(ctx, "terminal", {"command": "second child obs"}, sid="new")
     ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="new")
     clock.t += 60
     text = turn(ctx, sid="new", parent="old")
-    assert "parent item" not in text and "child obs" in text and "child check" in text
-    items = call_tool(ctx, sid="new", action="list")["items"]
-    assert sorted(i["id"] for i in items) == [2]
-    assert call_tool(ctx, sid="new", action="add", kind="open", text="next")["id"] == 3
+    assert "parent obs" not in text and "child obs" in text and "second child obs" in text
+    assert [o["what"] for o in ctx.state.get("s:new")["obs"]] == ["child obs", "second child obs"]
 
 
 
@@ -626,32 +537,6 @@ def test_hashed_and_raw_session_keys_cannot_alias():
     alias = hashed.split(":", 1)[1]
     assert tick._key(alias) != hashed
     assert tick._key("h:" + alias) != hashed
-
-
-def test_master_switch_disables_tool(env):
-    ctx, _ = env({"enabled": False})
-    assert "tick" not in ctx.tools
-    handler = tick.Tick(ctx).tool
-    assert json.loads(handler({"action": "add", "kind": "open", "text": "x"}, session_id="s1"))["ok"] is False
-
-
-def test_child_closes_only_its_own_item_by_id(env):
-    """A child can close an item by its own ID without changing the parent."""
-    ctx, clock = env()
-    turn(ctx, sid="old")
-    parent_id = call_tool(ctx, sid="old", action="add", kind="open", text="parent obligation")["id"]
-    ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="old")
-    child_id = call_tool(ctx, sid="new", action="add", kind="check", text="child check",
-                         after_minutes=0)["id"]
-    assert child_id != parent_id
-    clock.t += 60
-    turn(ctx, sid="new", parent="old")
-    assert not call_tool(ctx, sid="new", action="done", id=parent_id)["ok"]
-    assert call_tool(ctx, sid="new", action="done", id=child_id)["ok"]
-    open_items = call_tool(ctx, sid="new", action="list")["items"]
-    assert open_items == []
-    assert call_tool(ctx, sid="old", action="list")["items"][0]["id"] == parent_id
-
 
 
 # housekeeping ----------------------------------------------------------------------
@@ -756,12 +641,10 @@ class DirState(FileState):
         os.replace(tmp, self.path)
 
 
-def _dir_ctx(monkeypatch, tmp_path, legacy=None, now=T0, *, manual_default=True, settings=None):
+def _dir_ctx(monkeypatch, tmp_path, legacy=None, now=T0, *, settings=None):
     clock = Clock(now)
     monkeypatch.setattr(tick, "_now", clock)
     config = {"timezone": "America/New_York"}
-    if manual_default:
-        config["ledger"] = True  # Older storage tests exercise manual writes and renders.
     config.update(settings or {})
     ctx = FakeCtx(config)
     ctx.state = DirState(tmp_path / "plugin-data")
@@ -1074,13 +957,12 @@ def test_zone_cache_rereads_after_the_store_file_changes(monkeypatch, tmp_path):
 
 def test_an_unreadable_session_file_fails_open_and_is_left_alone(monkeypatch, tmp_path):
     ctx, _ = _dir_ctx(monkeypatch, tmp_path)
-    call_tool(ctx, sid="s1", action="add", kind="open", text="keep me")
+    tool(ctx, "mcp_existing", {}, sid="s1")
     path = _ledger(ctx).files.path("s:s1")
     path.write_bytes(b'{"key": "s:s1", "record": {"items": [')  # torn or damaged
     before = path.read_bytes()
     assert "[tick] now" in turn(ctx, sid="s1")  # clock only
     tool(ctx, "terminal", {"command": "ls"}, sid="s1")
-    assert call_tool(ctx, sid="s1", action="list")["ok"] is False
     assert path.read_bytes() == before
 
 
@@ -1089,16 +971,16 @@ def test_fallback_gc_never_loses_a_write_made_during_its_recheck(env, tmp_path, 
 
     ctx, clock = env({"session_ttl_days": 30})
     st = ctx.state = FileState(tmp_path / "state.json")  # a store path, no data_dir
-    call_tool(ctx, sid="busy", action="add", kind="open", text="mine")
+    tool(ctx, "mcp_old", {}, sid="busy")
     clock.t += 31 * 86400  # idle past the TTL: a gc candidate
     real_read, main, workers = migration._read_store, threading.current_thread(), []
 
     def read(path):
         snapshot = real_read(path)
         if path == st.path and "s:trigger" in snapshot and threading.current_thread() is main:
-            # Under GC's candidate lock, an add for the same session must wait.
-            w = threading.Thread(target=call_tool, args=(ctx,),
-                                 kwargs=dict(sid="busy", action="add", kind="open", text="new"))
+            # Under GC's candidate lock, a capture for the same session must wait.
+            w = threading.Thread(target=tool, args=(ctx, "mcp_new", {}),
+                                 kwargs=dict(sid="busy"))
             workers.append(w)
             w.start()
             w.join(0.5)
@@ -1110,7 +992,7 @@ def test_fallback_gc_never_loses_a_write_made_during_its_recheck(env, tmp_path, 
     workers[0].join(10)
     assert not workers[0].is_alive()
     rec = st._all().get("s:busy")
-    assert rec is not None and "new" in [i["text"] for i in rec["items"]]
+    assert rec is not None and "mcp_new" in [o["tool"] for o in rec["obs"]]
 
 
 def test_files_gc_skips_busy_sessions_without_adding_up_waits(monkeypatch, tmp_path):

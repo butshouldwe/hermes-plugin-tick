@@ -1,4 +1,4 @@
-"""Counter seeding, compaction and host lock checks for the 0.2.x upgrade."""
+"""Compaction, copy proof and host lock checks for the 0.2.x upgrade."""
 from __future__ import annotations
 
 import importlib.machinery
@@ -8,12 +8,12 @@ import sys
 
 import pytest
 import test_migration
-from test_tick import T0, FileState, _dir_ctx, _ledger, _rec, call_tool, tick
+from test_tick import T0, FileState, _dir_ctx, _ledger, _rec, tick, turn
 
 
 @pytest.mark.parametrize("bad", [7, True, 2.5])
 @pytest.mark.parametrize("position", [0, 1, 2], ids=["first", "middle", "last"])
-def test_seed_past_malformed_items(monkeypatch, tmp_path, bad, position):
+def test_migration_copies_past_malformed_items(monkeypatch, tmp_path, bad, position):
     broken = _rec(None, items=bad)
     live = _rec(T0, items=[{"id": 12, "kind": "open", "text": "carry", "t": T0}])
     expired = _rec(T0 - 31 * 86400, items=[None, {"id": 40}, {"id": 99.5}])
@@ -23,54 +23,30 @@ def test_seed_past_malformed_items(monkeypatch, tmp_path, bad, position):
     ledger = _ledger(ctx)
     files = ledger.files
     assert ledger.migration.done(files)
-    assert json.loads((files.root / "ids.json").read_text()) == {"next": 41}
-    assert (files.root / "ids.seeded").exists()
     assert files.get("s:live") == live
-    assert call_tool(ctx, sid="live", action="add", kind="open", text="new") == {"ok": True, "id": 41}
-    assert not call_tool(ctx, sid="broken", action="add", kind="open", text="unsafe")["ok"]
+    assert files.get(tick._key("old/key")) is None  # expired records are not carried
+    assert "[tick] now" in turn(ctx, sid="live")
+    assert files.get("s:live")["items"] == live["items"]  # stored items stay opaque
     assert files.get("s:broken") == broken  # still available for repair after compaction
 
 
-def test_first_add_seeds_during_interrupted_upgrade(monkeypatch, tmp_path):
+def test_first_turn_during_interrupted_upgrade_leaves_legacy_store(monkeypatch, tmp_path):
     legacy = {"s:broken": _rec(T0, items=True), "ids:next": 50,
               "s:other": _rec(T0, items=[{"id": 15}])}
 
     def interrupted(self):
-        raise OSError("before seeding")
+        raise OSError("before copying")
 
     with monkeypatch.context() as mp:
         mp.setattr(test_migration.migration.Migration, "run", interrupted)
         ctx, _ = _dir_ctx(monkeypatch, tmp_path, legacy)
-    assert not (_ledger(ctx).files.root / "ids.json").exists()
-    assert call_tool(ctx, action="add", kind="open", text="fresh") == {"ok": True, "id": 50}
+    files = _ledger(ctx).files
+    assert not _ledger(ctx).migration.done(files)
+    assert "[tick] now" in turn(ctx)
     assert ctx.state._all() == legacy
     tick.register(ctx)
-    assert call_tool(ctx, action="add", kind="open", text="next")["id"] == 51
-
-
-@pytest.mark.parametrize("unsafe", [True, 7.5, "bad"])
-def test_bad_items_do_not_excuse_unsafe_counter(monkeypatch, tmp_path, unsafe):
-    legacy = {"s:broken": _rec(None, items=7), "ids:next": unsafe}
-    ctx, _ = _dir_ctx(monkeypatch, tmp_path, legacy)
-    result = call_tool(ctx, action="add", kind="open", text="unsafe")
-    assert not result["ok"] and "ids.json" in result["error"]
-    assert not (_ledger(ctx).files.root / "ids.json").exists()
-
-
-@pytest.mark.parametrize("has_id", [False, True])
-def test_fallback_scans_past_bad_items(env, tmp_path, has_id):
-    ctx, _ = env()
-    ctx.state = FileState(tmp_path / "state.json")
-    ctx.state.set("s:broken", _rec(T0, items=7))
-    if has_id:
-        ctx.state.set("h:later", _rec(T0, items=[{"id": 12}]))
-    result = call_tool(ctx, action="add", kind="open", text="new")
-    if has_id:
-        assert not result["ok"] and "ids:next is missing" in result["error"]
-        assert ctx.state.get("ids:next") is None
-    else:
-        assert result == {"ok": True, "id": 1}
-    assert ctx.state.get("s:broken") == _rec(T0, items=7)
+    assert _ledger(ctx).migration.done(files)
+    assert files.get("s:other") == legacy["s:other"]
 
 
 _OPEN = {"id": 1, "kind": "open", "text": "carry me", "t": T0 - 60}
@@ -78,7 +54,7 @@ _OBS = {"tool": "read_file", "t": T0 - 60}
 
 
 @pytest.mark.parametrize("case", ["live-then-null", "nested-items", "ids:next"])
-def test_first_add_cannot_bypass_rejected_migration(env, tmp_path, case):
+def test_first_write_cannot_bypass_rejected_migration(env, tmp_path, case):
     ctx, _ = env()
     ctx.state = test_migration.DirState(tmp_path)
     live = json.dumps({"s:live": _rec(T0, items=[_OPEN])}).encode()
@@ -91,45 +67,30 @@ def test_first_add_cannot_bypass_rejected_migration(env, tmp_path, case):
     tick.register(ctx)
     files = _ledger(ctx).files
     assert not _ledger(ctx).migration.done(files)
-    result = call_tool(ctx, sid="other", action="add", kind="open", text="new")
-    assert not result["ok"] and "duplicate JSON key" in result["error"], result
+    assert "[tick] now" in turn(ctx, sid="other")
     assert ctx.state.path.read_bytes() == raw
-    assert not (tmp_path / "ids.json").exists() and not (tmp_path / "ids.seeded").exists()
     assert not any(files.dir.glob("*.json"))
 
     # Repair only the duplicate. A legacy counter may cover IDs already pruned.
     ctx.state.path.write_bytes(live[:-1] + b',"ids:next":8}' if case == "ids:next" else live)
     tick.register(ctx)
     assert _ledger(ctx).migration.done(files)
-    assert call_tool(ctx, sid="live", action="list") == {"ok": True, "items": [_OPEN]}
-    expected = 8 if case == "ids:next" else 2
-    assert call_tool(ctx, sid="other", action="add", kind="open", text="new") == {"ok": True, "id": expected}
+    assert _ledger(ctx).load("live")["items"] == [_OPEN]
+    assert "[tick] now" in turn(ctx, sid="other")
     tick.register(ctx)
-    assert call_tool(ctx, sid="third", action="add", kind="open", text="again")["id"] == expected + 1
+    assert "[tick] now" in turn(ctx, sid="third")
+    assert files.get("s:live")["items"] == [_OPEN]
 
 
-def test_fallback_missing_counter_cannot_ignore_hidden_id(env, tmp_path):
+def test_fallback_write_cannot_ignore_hidden_duplicate(env, tmp_path):
     ctx, _ = env()
     ctx.state = FileState(tmp_path / "state.json")
     raw = b'{"s:live":{"items":[{"id":1}]},"s:live":null}'
     ctx.state.path.write_bytes(raw)
-    result = call_tool(ctx, sid="other", action="add", kind="open", text="new")
-    assert not result["ok"] and "duplicate JSON key" in result["error"], result
-    assert ctx.state.path.read_bytes() == raw  # no counter, seed marker or session write
-
-
-def test_duplicate_next_cannot_reuse_an_id(monkeypatch, tmp_path):
-    ctx, _ = _dir_ctx(monkeypatch, tmp_path)
-    assert call_tool(ctx, sid="live", action="add", kind="open", text="first")["id"] == 1
-    files = _ledger(ctx).files
-    ids = files.root / "ids.json"
-    raw = b'{"next":2,"next":1}'
-    ids.write_bytes(raw)
-    result = call_tool(ctx, sid="other", action="add", kind="open", text="new")
-    assert not result["ok"] and "ids.json" in result["error"], result
-    assert ids.read_bytes() == raw and not files.path("s:other").exists()
-    ids.write_text('{"next":2}')
-    assert call_tool(ctx, sid="other", action="add", kind="open", text="new")["id"] == 2
+    assert "[tick] now" in turn(ctx, sid="other")
+    assert ctx.state.path.read_bytes() == raw  # no session write
+    ctx.hooks["post_tool_call"](session_id="other", tool_name="terminal", args={}, status="ok")
+    assert ctx.state.path.read_bytes() == raw
 
 
 def _stalled(monkeypatch, tmp_path, key):
@@ -148,7 +109,7 @@ def test_retry_keeps_last_usable_source(monkeypatch, tmp_path, sid, interrupted)
     key = tick._key(sid)
     ctx, files, keep = _stalled(monkeypatch, tmp_path, key)
     keep[key] = ctx.state._all()[key]
-    files.set(key, _rec(T0, items=7))
+    files.set(key, _rec(T0, obs=7))  # a record the plugin still refuses to rewrite
     damaged = files.path(key).read_bytes()
     marker = files.dir / test_migration.migration.LEGACY_COMPACTED
     write = test_migration.migration._write_json
@@ -164,8 +125,7 @@ def test_retry_keeps_last_usable_source(monkeypatch, tmp_path, sid, interrupted)
         tick.register(ctx)
     assert _ledger(ctx).migration.done(files) and marker.exists() != interrupted
     assert files.get("s:retry") == _rec(T0)
-    result = call_tool(ctx, sid=sid, action="list")
-    assert not result["ok"] and "ledger unavailable" in result["error"]
+    assert "[tick] now" in turn(ctx, sid=sid)
     assert files.path(key).read_bytes() == damaged
     assert ctx.state._all() == keep
     tick.register(ctx)
@@ -174,7 +134,7 @@ def test_retry_keeps_last_usable_source(monkeypatch, tmp_path, sid, interrupted)
     files.delete(key)  # even a later absence must not reopen retained work
     tick.register(ctx)
     assert files.document(key) is None
-    assert call_tool(ctx, sid=sid, action="list") == {"ok": True, "items": []}
+    assert _ledger(ctx).load(sid).get("items", []) == []
     assert ctx.state._all() == keep
 
 
@@ -227,7 +187,7 @@ def test_retry_does_not_certify_unusable_contents(monkeypatch, tmp_path, sid, re
 def test_retry_respects_session_winner(monkeypatch, tmp_path, sid, mode):
     key = tick._key(sid)
     ctx, files, keep = _stalled(monkeypatch, tmp_path, key)
-    # Read precedence does not prove a copy, even after a successful tool save.
+    # Read precedence does not prove a copy, even after a newer session save.
     keep[key] = ctx.state._all()[key]
     expected = []
     if mode == "retired":
@@ -238,15 +198,14 @@ def test_retry_respects_session_winner(monkeypatch, tmp_path, sid, mode):
         parents = [] if mode == "no-parents" else ["parent", "older/parent"]
         files.set(key, _rec(T0, inherit_from=parents))
     else:
-        assert call_tool(ctx, sid=sid, action="done", id=1)["ok"]
-        assert call_tool(ctx, sid=sid, action="add", kind="check", text="new", after_minutes=0)["ok"]
-        expected = [{"id": 2, "kind": "check", "text": "new", "t": T0, "due": T0}]
+        expected = [dict(_OPEN, done=T0), {"id": 2, "kind": "check", "text": "new", "t": T0, "due": T0}]
+        files.set(key, _rec(T0, items=expected))
     before = files.path(key).read_bytes()
     tick.register(ctx)
     assert (files.dir / test_migration.migration.LEGACY_COMPACTED).exists()
     assert ctx.state._all() == keep
     assert files.path(key).read_bytes() == before
-    assert call_tool(ctx, sid=sid, action="list") == {"ok": True, "items": expected}
+    assert _ledger(ctx).load(sid).get("items", []) == expected
 
 
 @pytest.mark.parametrize("sid", ["plain", "not/raw"], ids=["s", "h"])
@@ -323,7 +282,6 @@ def test_unsafe_shared_input_stops_before_writes(monkeypatch, tmp_path, premarke
         assert state.path.read_bytes() == raw
         assert marker.exists() == premarked
         assert not (files.dir / test_migration.migration.LEGACY_COMPACTED).exists()
-        assert not (tmp_path / "ids.json").exists() and not (tmp_path / "ids.seeded").exists()
         assert not any(files.path(k).exists() for k in ("s:other", "s:live", "s:extra"))
     state.path.write_bytes(b'\xef\xbb\xbf' + valid)  # operator repairs the source
     tick.register(ctx)

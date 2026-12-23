@@ -2,7 +2,7 @@
 
 import ast
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from types import ModuleType
 from zoneinfo import ZoneInfo
 
@@ -45,7 +45,14 @@ def test_home_zone_resolution(monkeypatch, env_zone, multiplex, config, expected
     else:
         monkeypatch.setenv("HERMES_TIMEZONE", env_zone)
 
-    assert tick._resolve_tz("") == (ZoneInfo(expected) if expected else datetime.now().astimezone().tzinfo)
+    zone = tick._resolve_tz("")
+    if expected:
+        assert zone == ZoneInfo(expected)
+    else:
+        now = datetime.now(UTC)
+        host = now.astimezone()
+        assert now.astimezone(zone).utcoffset() == host.utcoffset()
+        assert now.astimezone(zone).tzname() == host.tzname()
     assert len(reads) == (0 if env_zone and not multiplex else 1)
 
 

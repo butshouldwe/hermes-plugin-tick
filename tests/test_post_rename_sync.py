@@ -1,8 +1,8 @@
-"""A ledger save that renamed into place must not answer with a retryable failure.
+"""A ledger save that renamed into place stays saved and is never repeated.
 
-A directory fsync failure after ``os.replace`` leaves the new record on disk.
-The tool call succeeded; a bare ``ok=false`` makes the agent repeat the add and
-store the item twice. Synthetic temporary ledgers only.
+A directory fsync failure after ``os.replace`` leaves the new observation on
+disk. The hook fails open, so the observation is neither lost nor stored twice.
+Synthetic temporary ledgers only.
 """
 from __future__ import annotations
 
@@ -15,10 +15,7 @@ import pathlib
 import stat
 
 import pytest
-from test_tick import T0, DirState, FileState, _ledger, _rec, call_tool, tick
-
-WARNING = ("tick: ledger saved, but the directory sync failed; "
-           "the latest write may not survive a crash")
+from test_tick import T0, DirState, FileState, _ledger, tick, tool
 
 
 def _faulter(monkeypatch, *, dir_call=None, all_dirs=False,
@@ -40,21 +37,18 @@ def _faulter(monkeypatch, *, dir_call=None, all_dirs=False,
     return counts
 
 
-def _caller_add(ctx, text):
-    """Issue the add again only when the caller sees a failure result."""
-    result = call_tool(ctx, action="add", kind="open", text=text)
-    if result.get("ok") is False:
-        result = call_tool(ctx, action="add", kind="open", text=text)
-    return result
+def _observe(ctx, sid="s1"):
+    """Record one observation; the hook fails open and returns nothing."""
+    tool(ctx, "terminal", {}, sid=sid)
 
 
 def _doc(path):
     return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
 
 
-def _texts(path, key="s:s1"):
+def _tools(path, key="s:s1"):
     rec = _doc(path).get(key) or {}
-    return [i.get("text") for i in rec.get("items", [])]
+    return [o.get("tool") for o in rec.get("obs", [])]
 
 
 def _seed_existing(path, obs_count=2):
@@ -63,29 +57,20 @@ def _seed_existing(path, obs_count=2):
             "last": T0 - 3600, "compacted": False, "touched": T0 - 3600,
             "obs": [{"tool": "read_file", "t": T0 - 3600 + i, "status": "ok"}
                     for i in range(obs_count)],
-            "items": [
-                {"id": 1, "kind": "open", "text": "seed open", "t": T0 - 3600},
-                {"id": 2, "kind": "decision", "text": "seed closed", "t": T0 - 3600,
-                 "done": T0 - 60},
-                {"id": 3, "kind": "open", "text": "seed open two", "t": T0 - 3600},
-            ],
         },
-        "ids:next": 4, "ids:seeded": True,
     }), encoding="utf-8")
 
 
-# --- the contract on the tool result ------------------------------------------------
+# --- the contract on the observation hook ------------------------------------------------
 
 
-def test_post_rename_dir_fsync_failure_reports_success_with_warning(env, tmp_path, monkeypatch):
+def test_post_rename_dir_fsync_failure_still_saves_observation_once(env, tmp_path, monkeypatch):
     ctx, _ = env()
     ctx.state = FileState(tmp_path / "state.json")
     tick.register(ctx)
-    _faulter(monkeypatch, dir_call=2)  # #1 is the id counter write, #2 the ledger save
-    result = _caller_add(ctx, "post-rename item")
-    assert result == {"ok": True, "id": 1, "durability_warning": WARNING}
-    assert _texts(ctx.state.path) == ["post-rename item"]
-    assert _doc(ctx.state.path)["ids:next"] == 2
+    _faulter(monkeypatch, dir_call=1)  # the ledger save is the only directory sync
+    _observe(ctx)
+    assert _tools(ctx.state.path) == ["terminal"]
 
 
 def test_post_rename_dir_fsync_failure_with_existing_session_prunes_once(
@@ -94,18 +79,15 @@ def test_post_rename_dir_fsync_failure_with_existing_session_prunes_once(
     state = ctx.state = FileState(tmp_path / "state.json")
     _seed_existing(state.path)
     tick.register(ctx)
-    _faulter(monkeypatch, dir_call=2)
-    result = _caller_add(ctx, "post-rename item")
-    assert result == {"ok": True, "id": 4, "durability_warning": WARNING}
+    _faulter(monkeypatch, dir_call=1)
+    _observe(ctx)
     rec = _doc(state.path)["s:s1"]
-    assert [i["text"] for i in rec["items"]] == [
-        "seed open", "seed closed", "seed open two", "post-rename item"]
-    assert len(rec["obs"]) == 1  # pruning already completed before the fsync
-    assert [i["text"] for i in rec["items"]].count("post-rename item") == 1
+    assert [o["tool"] for o in rec["obs"]] == ["terminal"]  # pruning completed before the fsync
+    assert rec["obs_dropped"] == 2
 
 
 @pytest.mark.parametrize("seeded", [False, True], ids=["fresh", "existing"])
-def test_every_directory_fsync_failing_fails_at_the_counter_before_saving(
+def test_every_directory_fsync_failing_still_saves_with_one_directory_sync(
         env, tmp_path, monkeypatch, seeded):
     ctx, _ = env({"max_observations": 1})
     state = ctx.state = FileState(tmp_path / "state.json")
@@ -113,35 +95,12 @@ def test_every_directory_fsync_failing_fails_at_the_counter_before_saving(
         _seed_existing(state.path)
     tick.register(ctx)
     counts = _faulter(monkeypatch, all_dirs=True)
-    result = call_tool(ctx, action="add", kind="open", text="post-rename item")
-    assert result["ok"] is False
-    assert "durability_warning" not in result
-    assert "synthetic directory fsync failure" in result["error"]
-    assert counts["dir"] == 1  # the counter write fails before the ledger save
-    assert _texts(state.path).count("post-rename item") == 0
+    _observe(ctx)
+    assert counts["dir"] == 1  # the ledger save is the only directory sync
+    assert _tools(state.path) == ["terminal"]
 
 
-@pytest.mark.parametrize("action", ["list", "done"])
-def test_list_and_done_keep_their_fields_and_add_the_warning(
-        env, tmp_path, monkeypatch, action):
-    ctx, _ = env()
-    state = ctx.state = FileState(tmp_path / "state.json")
-    item = {"id": 1, "kind": "open", "text": "keep me", "t": T0 - 60}
-    state.path.write_text(json.dumps({
-        "s:s1": _rec(T0 - 60, items=[item]),
-        "ids:next": 2, "ids:seeded": True,
-    }), encoding="utf-8")
-    tick.register(ctx)
-    _faulter(monkeypatch, dir_call=1)
-    args = {"action": "list"} if action == "list" else {"action": "done", "id": 1}
-    result = call_tool(ctx, **args)
-    if action == "list":
-        assert result == {"ok": True, "items": [item], "durability_warning": WARNING}
-    else:
-        assert result == {"ok": True, "id": 1, "durability_warning": WARNING}
-
-
-# --- failures before the rename stay ok=false ---------------------------------------
+# --- failures before the rename leave the store unchanged ---------------------------------------
 
 
 def test_unsynced_publication_without_an_ok_result_is_never_a_success(
@@ -154,26 +113,24 @@ def test_unsynced_publication_without_an_ok_result_is_never_a_success(
         raise tick._UnsyncedPublication("synthetic publication failure")
 
     monkeypatch.setattr(tick, "_set_state_key", unsynced)
-    result = call_tool(ctx, action="tz", zone="Asia/Tokyo")
-    assert result == {"ok": False,
-                      "error": "tick ledger unavailable: synthetic publication failure"}
+    assert ctx.commands["tz"]("Asia/Tokyo") == (
+        "tick: time zone unavailable (synthetic publication failure)")
 
 
-def test_file_fsync_failure_before_rename_stays_ok_false(env, tmp_path, monkeypatch):
+def test_file_fsync_failure_before_rename_leaves_the_store_unchanged(
+        env, tmp_path, monkeypatch, caplog):
     ctx, _ = env()
     state = ctx.state = FileState(tmp_path / "state.json")
     tick.register(ctx)
-    _faulter(monkeypatch, file_call=2)  # ledger save; the counter write is #1
-    result = call_tool(ctx, action="add", kind="open", text="never saved")
-    assert result["ok"] is False
-    assert "durability_warning" not in result
-    assert "synthetic file fsync failure" in result["error"]
-    doc = _doc(state.path)
-    assert "s:s1" not in doc, "the rename happened before a pre-rename failure"
-    assert doc["ids:next"] == 2
+    _faulter(monkeypatch, file_call=1)  # the ledger save
+    with caplog.at_level(logging.DEBUG, logger=tick.logger.name):
+        _observe(ctx)
+    assert "synthetic file fsync failure" in caplog.text
+    assert _doc(state.path) == {}, "the rename happened before a pre-rename failure"
 
 
-def test_os_replace_failure_before_rename_stays_ok_false(env, tmp_path, monkeypatch):
+def test_os_replace_failure_before_rename_leaves_the_store_unchanged(
+        env, tmp_path, monkeypatch, caplog):
     ctx, _ = env()
     state = ctx.state = FileState(tmp_path / "state.json")
     tick.register(ctx)
@@ -182,27 +139,26 @@ def test_os_replace_failure_before_rename_stays_ok_false(env, tmp_path, monkeypa
 
     def failing(src, dst):
         calls.append(pathlib.Path(dst))
-        if len(calls) == 2:  # counter write first, ledger save second
+        if len(calls) == 1:  # the ledger save
             raise OSError(errno.EIO, "synthetic replace failure")
         return real(src, dst)
 
     monkeypatch.setattr(os, "replace", failing)
-    result = call_tool(ctx, action="add", kind="open", text="never saved")
-    assert result["ok"] is False
-    assert "durability_warning" not in result
-    assert "synthetic replace failure" in result["error"]
+    with caplog.at_level(logging.DEBUG, logger=tick.logger.name):
+        _observe(ctx)
+    assert "synthetic replace failure" in caplog.text
     assert "s:s1" not in _doc(state.path)
 
 
-def test_quota_failure_before_rename_stays_ok_false(env, tmp_path, monkeypatch):
+def test_quota_failure_before_rename_leaves_the_store_unchanged(
+        env, tmp_path, monkeypatch, caplog):
     ctx, _ = env()
     state = ctx.state = FileState(tmp_path / "state.json")
     tick.register(ctx)
     monkeypatch.setattr(tick, "SHARED_STATE_QUOTA_BYTES", 20)
-    result = call_tool(ctx, action="add", kind="open", text="much too large for quota")
-    assert result["ok"] is False
-    assert "durability_warning" not in result
-    assert "quota" in result["error"]
+    with caplog.at_level(logging.DEBUG, logger=tick.logger.name):
+        _observe(ctx)
+    assert "quota" in caplog.text
     assert state.path.read_text(encoding="utf-8") == "{}"
 
 
@@ -311,41 +267,38 @@ def _close_failing_lock(monkeypatch, lock_dir, *, call=2):
     return handles
 
 
-def test_lock_close_failure_after_rename_acknowledges_the_published_add(
+def test_lock_close_failure_after_rename_keeps_the_published_observation(
         env, tmp_path, monkeypatch):
     ctx, _ = env()
     state = ctx.state = FileState(tmp_path / "state.json")
     tick.register(ctx)
-    handles = _close_failing_lock(monkeypatch, tmp_path, call=2)  # ledger writer lock
-    result = _caller_add(ctx, "lock close after rename")
-    assert result == {"ok": True, "id": 1}
-    assert len(handles) == 2, handles
-    assert _texts(state.path).count("lock close after rename") == 1
+    handles = _close_failing_lock(monkeypatch, tmp_path, call=1)  # ledger writer lock
+    _observe(ctx)
+    assert len(handles) == 1, handles
+    assert _tools(state.path) == ["terminal"]
 
 
-def test_lock_close_failure_with_dir_fsync_failure_keeps_the_warning(
+def test_lock_close_failure_with_dir_fsync_failure_keeps_the_observation(
         env, tmp_path, monkeypatch):
     ctx, _ = env()
     state = ctx.state = FileState(tmp_path / "state.json")
     tick.register(ctx)
-    _faulter(monkeypatch, dir_call=2)
-    _close_failing_lock(monkeypatch, tmp_path, call=2)
-    result = _caller_add(ctx, "close and sync failure")
-    assert result == {"ok": True, "id": 1, "durability_warning": WARNING}
-    assert _texts(state.path).count("close and sync failure") == 1
+    _faulter(monkeypatch, dir_call=1)
+    _close_failing_lock(monkeypatch, tmp_path, call=1)
+    _observe(ctx)
+    assert _tools(state.path) == ["terminal"]
 
 
-def test_files_mode_lock_close_failure_after_save_acknowledges_the_add(
+def test_files_mode_lock_close_failure_after_save_keeps_the_observation(
         env, tmp_path, monkeypatch):
     ctx, _ = env()
     ctx.state = DirState(tmp_path / "plugin-data")
     tick.register(ctx)
     lock_dir = pathlib.Path(ctx.state.data_dir) / "locks"
-    _close_failing_lock(monkeypatch, lock_dir, call=2)  # session lock, after ids lock
-    result = _caller_add(ctx, "files lock close")
-    assert result == {"ok": True, "id": 1}
-    items = _ledger(ctx).files.get("s:s1")["items"]
-    assert [i["text"] for i in items].count("files lock close") == 1
+    _close_failing_lock(monkeypatch, lock_dir, call=1)  # session lock
+    _observe(ctx)
+    obs = _ledger(ctx).files.get("s:s1")["obs"]
+    assert [o["tool"] for o in obs] == ["terminal"]
 
 
 def test_lock_close_failure_does_not_replace_an_error_in_flight(tmp_path, monkeypatch):
@@ -356,7 +309,7 @@ def test_lock_close_failure_does_not_replace_an_error_in_flight(tmp_path, monkey
 
 
 @pytest.mark.parametrize("dir_fsync_fails", [False, True], ids=["synced", "unsynced"])
-def test_unlink_failure_after_replace_never_turns_success_into_failure(
+def test_unlink_failure_after_replace_never_loses_the_observation(
         env, tmp_path, monkeypatch, dir_fsync_fails):
     ctx, _ = env()
     state = ctx.state = FileState(tmp_path / "state.json")
@@ -368,7 +321,7 @@ def test_unlink_failure_after_replace_never_turns_success_into_failure(
     def replacing(src, dst):
         result = real_replace(src, dst)
         replaces.append(dst)
-        if len(replaces) == 2:  # ledger save; the counter write is first
+        if len(replaces) == 1:  # the ledger save
             armed.append(True)
         return result
 
@@ -379,19 +332,15 @@ def test_unlink_failure_after_replace_never_turns_success_into_failure(
         return real_unlink(target, *args, **kwargs)
 
     if dir_fsync_fails:
-        _faulter(monkeypatch, dir_call=2)
+        _faulter(monkeypatch, dir_call=1)
     monkeypatch.setattr(os, "replace", replacing)
     monkeypatch.setattr(os, "unlink", unlinking)
-    result = _caller_add(ctx, "unlink after replace")
-    expected = {"ok": True, "id": 1}
-    if dir_fsync_fails:
-        expected["durability_warning"] = WARNING
-    assert result == expected
-    assert _texts(state.path).count("unlink after replace") == 1
+    _observe(ctx)
+    assert _tools(state.path) == ["terminal"]
 
 
 def test_ledger_replace_failure_with_failing_cleanup_keeps_original_error(
-        env, tmp_path, monkeypatch):
+        env, tmp_path, monkeypatch, caplog):
     ctx, _ = env()
     state = ctx.state = FileState(tmp_path / "state.json")
     tick.register(ctx)
@@ -401,7 +350,7 @@ def test_ledger_replace_failure_with_failing_cleanup_keeps_original_error(
 
     def replacing(src, dst):
         calls.append(dst)
-        if len(calls) == 2:  # ledger save; the counter write is first
+        if len(calls) == 1:  # the ledger save
             armed.append(True)
             raise OSError(errno.EIO, "synthetic replace failure")
         return real_replace(src, dst)
@@ -414,10 +363,10 @@ def test_ledger_replace_failure_with_failing_cleanup_keeps_original_error(
 
     monkeypatch.setattr(os, "replace", replacing)
     monkeypatch.setattr(os, "unlink", unlinking)
-    result = call_tool(ctx, action="add", kind="open", text="replace before rename")
-    assert result["ok"] is False
-    assert "durability_warning" not in result
-    assert "synthetic replace failure" in result["error"]
+    with caplog.at_level(logging.DEBUG, logger=tick.logger.name):
+        _observe(ctx)
+    assert "synthetic replace failure" in caplog.text
+    assert "synthetic unlink failure" not in caplog.text
     assert "s:s1" not in _doc(state.path)
 
 
@@ -440,7 +389,7 @@ def test_unlink_failure_before_rename_keeps_the_original_error(tmp_path, monkeyp
     assert _doc(path) == {"old": True}
 
 
-# --- round 3: a lock-release diagnostic cannot raise, counter sync errors propagate ---
+# --- round 3: a lock-release diagnostic cannot raise ---
 
 
 class _RaisingDebugHandler(logging.Handler):
@@ -449,7 +398,10 @@ class _RaisingDebugHandler(logging.Handler):
         self.seen = []
 
     def emit(self, record):
-        self.seen.append(record.getMessage())
+        message = record.getMessage()
+        self.seen.append(message)
+        if "failed open" in message:
+            return  # The hook's own fail-open line is the unsynced case's expected log.
         raise OSError(errno.EIO, "synthetic DEBUG handler failure")
 
 
@@ -467,94 +419,29 @@ def _raising_debug_logging(logger):
 
 
 @pytest.mark.parametrize("dir_fsync_fails", [False, True], ids=["synced", "unsynced"])
-def test_lock_close_failure_never_logs_even_when_a_debug_handler_raises(
+def test_lock_close_failure_never_raises_even_when_a_debug_handler_raises(
         env, tmp_path, monkeypatch, dir_fsync_fails):
     ctx, _ = env()
     state = ctx.state = FileState(tmp_path / "state.json")
     tick.register(ctx)
     if dir_fsync_fails:
-        _faulter(monkeypatch, dir_call=2)
-    _close_failing_lock(monkeypatch, tmp_path, call=2)  # ledger writer lock
+        _faulter(monkeypatch, dir_call=1)
+    _close_failing_lock(monkeypatch, tmp_path, call=1)  # ledger writer lock
     with _raising_debug_logging(tick.logger) as handler:
-        result = _caller_add(ctx, "close with raising debug handler")
-    expected = {"ok": True, "id": 1}
-    if dir_fsync_fails:
-        expected["durability_warning"] = WARNING
-    assert result == expected
-    assert handler.seen == []
-    assert _texts(state.path).count("close with raising debug handler") == 1
-
-
-def test_counter_dir_fsync_failure_reports_failure_and_retry_stores_one_item(
-        env, tmp_path, monkeypatch):
-    ctx, _ = env()
-    state = ctx.state = FileState(tmp_path / "state.json")
-    tick.register(ctx)
-    counts = _faulter(monkeypatch, dir_call=1)  # the id counter write
-    first = call_tool(ctx, action="add", kind="open", text="counter sync item")
-    assert first["ok"] is False
-    assert "durability_warning" not in first
-    assert "synthetic directory fsync failure" in first["error"]
-    assert "s:s1" not in _doc(state.path)
-    assert _doc(state.path)["ids:next"] == 2
-    retry = call_tool(ctx, action="add", kind="open", text="counter sync item")
-    assert retry == {"ok": True, "id": 2}
-    assert counts["dir"] == 3  # failed counter write, then retry counter and save
-    items = _doc(state.path)["s:s1"]["items"]
-    assert [(i["id"], i["text"]) for i in items] == [(2, "counter sync item")]
-
-
-def test_counter_dir_fsync_failure_then_state_retargeted_never_reuses_an_id(
-        env, tmp_path, monkeypatch):
-    ctx, _ = env()
-    old_target = tmp_path / "old-state.json"
-    old_target.write_text("{}", encoding="utf-8")
-    new_target = tmp_path / "new-state.json"
-    new_target.write_text(json.dumps({"ids:next": 1, "ids:seeded": True}),
-                          encoding="utf-8")
-    link = tmp_path / "state.json"
-    link.symlink_to(old_target)
-    ctx.state = FileState(link)
-    tick.register(ctx)
-    real = os.fsync
-    counts = {"dir": 0}
-
-    def faulty(fd):
-        kind = "dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
-        if kind == "dir":
-            counts["dir"] += 1
-            if counts["dir"] == 1:  # the id counter write
-                staged = tmp_path / ".state.retarget.tmp"
-                staged.symlink_to(new_target)
-                os.replace(staged, link)
-                raise OSError(errno.EIO, "synthetic directory fsync failure")
-        return real(fd)
-
-    monkeypatch.setattr(os, "fsync", faulty)
-    first = call_tool(ctx, action="add", kind="open", text="retargeted item")
-    assert first["ok"] is False
-    assert "durability_warning" not in first
-    assert "synthetic directory fsync failure" in first["error"]
-    assert "s:s1" not in _doc(new_target)
-    second = call_tool(ctx, action="add", kind="open", text="retargeted item")
-    third = call_tool(ctx, action="add", kind="open", text="second item")
-    assert second == {"ok": True, "id": 1}
-    assert third == {"ok": True, "id": 2}
-    items = _doc(new_target)["s:s1"]["items"]
-    assert [(i["id"], i["text"]) for i in items] == [
-        (1, "retargeted item"), (2, "second item")]
+        _observe(ctx)
+    assert [m for m in handler.seen if "failed open" not in m] == []
+    assert _tools(state.path) == ["terminal"]
 
 
 # --- per-session files mode ---------------------------------------------------------
 
 
-def test_files_mode_saves_unsynced_and_adds_no_warning(env, tmp_path, monkeypatch):
+def test_files_mode_saves_unsynced(env, tmp_path, monkeypatch):
     ctx, _ = env()
     ctx.state = DirState(tmp_path / "plugin-data")
     tick.register(ctx)
     counts = _faulter(monkeypatch, all_dirs=True, all_files=True)
-    result = call_tool(ctx, action="add", kind="open", text="files mode item")
-    assert result == {"ok": True, "id": 1}
+    _observe(ctx)
     assert counts == {"file": 0, "dir": 0}
-    items = _ledger(ctx).files.get("s:s1")["items"]
-    assert [i["text"] for i in items] == ["files mode item"]
+    obs = _ledger(ctx).files.get("s:s1")["obs"]
+    assert [o["tool"] for o in obs] == ["terminal"]
