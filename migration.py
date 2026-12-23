@@ -3,10 +3,9 @@
 Migration owns everything that runs once per profile: the ``.migrated-0.3``
 marker, reading a legacy record for a session whose first write happens
 before migration completes, copying live records under the per-session locks,
-seeding the item-id counter from the legacy counter, and the 0.3.1 compaction
-that removes tombstones and copies with a verified destination. Steady-state
-storage (``Ledger.update/load/save``) never lives here; the two have different
-change axes.
+and the 0.3.1 compaction that removes tombstones and copies with a verified
+destination. Steady-state storage (``Ledger.update/load/save``) lives outside
+this module.
 
 The lock, atomic-write, presence and clock primitives stay in the plugin
 package: this module reads them from ``__init__`` (the clock at call time, so a
@@ -239,9 +238,9 @@ class Migration:
     """One-shot upgrade from the 0.2.x shared store to the file store.
 
     ``done()`` answers the hot-path question (has the upgrade completed?) from
-    a cached marker. ``run()`` copies live session records out of ``ctx.state``
-    and seeds the id counter; ``compact()`` then removes only what it can prove
-    was copied. A failed pass writes no marker, so the next start retries it.
+    a cached marker. ``run()`` copies live session records out of ``ctx.state``.
+    ``compact()`` then removes only what it can prove was copied. A failed pass
+    writes no marker, so the next start retries it.
     """
 
     def __init__(self, ledger: Any):
@@ -258,10 +257,9 @@ class Migration:
         # A cached success may predate a forced retry.
         if self.done(files, refresh=True):
             return False
-        # Clock-only registration skips migration, even on a fresh profile.
-        # Disabling the ledger mid-upgrade must still protect pending sessions.
+        # Pending legacy sessions still need protection from revival.
         path = getattr(self.ledger.ctx.state, "path", None)
-        if self.ledger.cfg.ledger or path is None:
+        if path is None:
             return True
         return any(k.startswith(("s:", "h:")) for k in _read_store(pathlib.Path(path)))
 
@@ -298,8 +296,6 @@ class Migration:
                 return 0
             path = getattr(self.ledger.ctx.state, "path", None)
             legacy = _read_store(pathlib.Path(path)) if path is not None else {}
-            with _bounded("tick:ids", files.root / "locks" / "ids.lock"):
-                self.ledger.ids.seed(legacy)  # once: a lost counter is never reseeded
             cutoff = _now() - self.ledger.cfg.session_ttl_days * 86400
             copied = failed = 0
             for k, rec in legacy.items():

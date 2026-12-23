@@ -7,19 +7,22 @@ import pathlib
 import sys
 
 import pytest
-from test_tick import HOUR, T0, Clock, DirState, FakeCtx, call_tool, tick, turn
+from test_tick import HOUR, T0, Clock, DirState, FakeCtx, tick, turn
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DAY = 24 * HOUR
+
+
+def tz_call(ctx, zone="", days=None):
+    return tick.Tick(ctx).set_zone(zone, days)
 
 
 def device(ctx, zone, seen):
     ctx.state.set("client:device", {"tz": zone, "seen": seen, "source": "desktop"})
 
 
-@pytest.mark.parametrize("ledger", [False, True])
-def test_turn_resolves_home_zone_once(env, monkeypatch, ledger):
-    ctx, _ = env({"ledger": ledger})
+def test_turn_resolves_home_zone_once(env, monkeypatch):
+    ctx, _ = env()
     device(ctx, "America/Los_Angeles", T0)
     calls = []
     original = tick._resolve_tz
@@ -34,9 +37,8 @@ def test_turn_resolves_home_zone_once(env, monkeypatch, ledger):
 
 
 @pytest.mark.parametrize("unreadable", [False, True], ids=["device", "unreadable"])
-@pytest.mark.parametrize("ledger", [False, True])
-def test_failed_ledger_save_reuses_turn_zone(monkeypatch, tmp_path, unreadable, ledger):
-    ctx = FakeCtx({"timezone": "America/New_York", "ledger": ledger})
+def test_failed_session_save_reuses_turn_zone(monkeypatch, tmp_path, unreadable):
+    ctx = FakeCtx({"timezone": "America/New_York"})
     state = DirState(tmp_path)
     monkeypatch.setattr(ctx, "state", state)
     monkeypatch.setattr(tick, "_now", Clock(T0))
@@ -165,7 +167,7 @@ def test_stale_device_report_is_ignored(env):
 def test_override_beats_device_until_it_expires(env):
     ctx, clock = env()
     device(ctx, "America/Los_Angeles", T0 - HOUR)
-    r = call_tool(ctx, action="tz", zone="Europe/London", days=2)
+    r = tz_call(ctx, "Europe/London", days=2)
     assert r["ok"] and r["zone"] == "Europe/London"
     assert "00:00 BST (UTC+01:00, set by you)" in turn(ctx)
     clock.t += 2 * DAY + 60
@@ -175,14 +177,14 @@ def test_override_beats_device_until_it_expires(env):
 
 def test_override_home_clears_override(env):
     ctx, _ = env()
-    call_tool(ctx, action="tz", zone="Asia/Tokyo")
-    assert call_tool(ctx, action="tz", zone="home")["ok"]
+    tz_call(ctx, "Asia/Tokyo")
+    assert tz_call(ctx, "home")["ok"]
     assert "EDT" in turn(ctx) and "JST" not in turn(ctx, sid="s2")
 
 
 def test_client_zone_is_shared_across_sessions(env):
     ctx, _ = env()
-    call_tool(ctx, sid="a", action="tz", zone="Asia/Tokyo")
+    tz_call(ctx, "Asia/Tokyo")
     assert "JST" in turn(ctx, sid="b")
 
 
@@ -210,19 +212,19 @@ def test_gap_label_uses_client_zone(env):
     assert "(16:00)" in turn(ctx)
 
 
-# --- tool and /tz command --------------------------------------------------------
+# --- set_zone and /tz command --------------------------------------------------------
 
 
-def test_tz_tool_rejects_unknown_zone(env):
+def test_tz_set_zone_rejects_unknown_zone(env):
     ctx, _ = env()
-    r = call_tool(ctx, action="tz", zone="Mars/Olympus")
+    r = tz_call(ctx, "Mars/Olympus")
     assert r["ok"] is False and "IANA" in r["error"]
 
 
-def test_tz_tool_without_zone_reports_resolution(env):
+def test_tz_set_zone_without_zone_reports_resolution(env):
     ctx, _ = env()
     device(ctx, "America/Chicago", T0 - HOUR)
-    r = call_tool(ctx, action="tz")
+    r = tz_call(ctx)
     assert r["ok"] and r["zone"] == "America/Chicago" and r["source"] == "device"
 
 
@@ -240,13 +242,6 @@ def test_tz_command_reports_bad_input(env):
     ctx, _ = env()
     assert "IANA" in ctx.commands["tz"]("Nowhere/Land")
     assert "days" in ctx.commands["tz"]("Europe/Paris soon")
-
-
-def test_schema_includes_tz_action(env):
-    ctx, _ = env()
-    props = ctx.tools["tick"][1]["parameters"]["properties"]
-    assert "tz" in props["action"]["enum"]
-    assert "zone" in props and "days" in props
 
 
 # --- desktop backend (dashboard/plugin_api.py) -----------------------------------
@@ -428,13 +423,13 @@ def test_malformed_override_does_not_hide_valid_device(env):
     ctx.state.set("client:override", {"tz": "Asia/Tokyo", "set": T0, "until": "bad"})
     device(ctx, "America/Los_Angeles", T0 - HOUR)
     assert "PDT" in turn(ctx)
-    assert call_tool(ctx, action="tz")["source"] == "device"
+    assert tz_call(ctx)["source"] == "device"
 
 
 def test_override_matching_home_reports_override_source(env):
     ctx, _ = env()
     device(ctx, "America/Los_Angeles", T0 - HOUR)
-    r = call_tool(ctx, action="tz", zone="America/New_York", days=5)
+    r = tz_call(ctx, "America/New_York", days=5)
     assert r["source"] == "override"
     text = turn(ctx)
     assert "19:00 EDT (UTC-04:00)" in text and "home" not in text and "PDT" not in text
@@ -443,15 +438,15 @@ def test_override_matching_home_reports_override_source(env):
 @pytest.mark.parametrize("days", ["Infinity", "inf", "nan", "1e308"])
 def test_non_finite_days_rejected_without_writing(env, days):
     ctx, _ = env()
-    assert call_tool(ctx, action="tz", zone="Asia/Tokyo", days=days)["ok"] is False
+    assert tz_call(ctx, "Asia/Tokyo", days=days)["ok"] is False
     assert "finite" in ctx.commands["tz"](f"Asia/Tokyo {days}")
     assert ctx.state.data.get("client:override") is None
     json.dumps(ctx.state.data, allow_nan=False)
 
 
-def test_tz_tool_works_through_session_lock(env):
+def test_tz_set_zone_works_through_session_lock(env):
     ctx, _ = env()
-    assert call_tool(ctx, action="tz", zone="Asia/Tokyo")["ok"]
+    assert tz_call(ctx, "Asia/Tokyo")["ok"]
     assert "JST" in turn(ctx)
 
 

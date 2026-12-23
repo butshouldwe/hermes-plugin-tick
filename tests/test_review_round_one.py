@@ -5,11 +5,22 @@ import os
 import pathlib
 
 import pytest
-from test_read_or_refuse import _BOM, _ITEM, _store
-from test_tick import HOUR, T0, DirState, FileState, _ledger, _rec, call_tool, tick
+from test_tick import HOUR, T0, DirState, FileState, _ledger, _rec, tick, tool
+
+_BOM = b"\xef\xbb\xbf"
+_OBS = {"t": T0, "tool": "terminal", "status": "ok"}
 
 
-@pytest.mark.parametrize("target", ["gc", "ids:next", "ids:seeded", "session"])
+def _store(key, row, fault):
+    """A duplicate-key shared store: one live member and one null member."""
+    live = json.dumps({key: row}).encode()
+    null = json.dumps({key: None}).encode()
+    if fault == "live-null":
+        return live[:-1] + b"," + null[1:]
+    return null[:-1] + b"," + live[1:]
+
+
+@pytest.mark.parametrize("target", ["gc", "session"])
 @pytest.mark.parametrize("order", ["live-null", "null-live"])
 def test_fallback_writer_never_delegates_validated_bytes_to_reparsing_setter(
     env, tmp_path, monkeypatch, target, order
@@ -21,7 +32,7 @@ def test_fallback_writer_never_delegates_validated_bytes_to_reparsing_setter(
         initial["s:old"] = _rec(T0 - 40 * 86400)
     state.path.write_text(json.dumps(initial))
     raw = (json.dumps(initial).encode()[:-1] + b"," +
-           _store("s:unrelated", _rec(T0, items=[_ITEM]), order)[1:])
+           _store("s:unrelated", _rec(T0, obs=[_OBS]), order)[1:])
     setter = state.set
     calls = []
 
@@ -38,19 +49,17 @@ def test_fallback_writer_never_delegates_validated_bytes_to_reparsing_setter(
     if target == "gc":
         ctx.hooks["pre_llm_call"].__self__._gc()
     else:
-        assert call_tool(ctx, sid="new", action="list" if target == "session" else "add",
-                         kind="open", text="new")["ok"]
+        tool(ctx, "terminal", {}, sid="new")
     assert not calls, "fallback writer handed validated state to a reparsing setter"
     disk = json.loads(state.path.read_bytes())
     assert "s:unrelated" not in disk and disk["client:other"] == initial["client:other"]
     if target == "gc":
         assert "s:old" not in disk
-    elif target != "session":
-        assert disk["ids:next"] == 2 and disk["ids:seeded"] is True
-        assert disk["s:new"]["items"][0]["id"] == 1
+    else:
+        assert [o["tool"] for o in disk["s:new"]["obs"]] == ["terminal"]
 
 
-@pytest.mark.parametrize("target", ["gc", "counter", "session"])
+@pytest.mark.parametrize("target", ["gc", "session"])
 def test_fallback_writer_respects_shared_lock_and_recovers_after_repair(
     env, tmp_path, monkeypatch, target
 ):
@@ -63,8 +72,7 @@ def test_fallback_writer_respects_shared_lock_and_recovers_after_repair(
     path = state.path
     tick_instance = ctx.hooks["pre_llm_call"].__self__
     monkeypatch.setattr(tick, "LOCK_WAIT_S", 0)
-    initial = {"s:old": _rec(T0 - 40 * 86400, items=[_ITEM]), "ids:next": 2,
-               "client:other": [1.0, -0.0]}
+    initial = {"s:old": _rec(T0 - 40 * 86400, obs=[_OBS]), "client:other": [1.0, -0.0]}
     before = json.dumps(initial).encode()
     path.write_bytes(before)
 
@@ -72,34 +80,30 @@ def test_fallback_writer_respects_shared_lock_and_recovers_after_repair(
         if target == "gc":
             tick_instance._gc()
             clock.t += 6 * HOUR
-            return None
-        return call_tool(ctx, sid="new", action="add" if target == "counter" else "list",
-                         kind="open", text="new")
+        else:
+            tool(ctx, "terminal", {}, sid="new")
 
     with path.with_name(".state.json.lock").open("a+") as owner:
         fcntl.flock(owner, fcntl.LOCK_EX)
-        result = attempt()
+        attempt()
         assert path.read_bytes() == before, "fallback writer ignored the shared writer lock"
-        if result is not None:
-            assert not result["ok"] and "busy" in result["error"]
-        bad = before[:-1] + b"," + _store("s:unrelated", _rec(T0, items=[_ITEM]), "live-null")[1:]
+        bad = before[:-1] + b"," + _store("s:unrelated", _rec(T0, obs=[_OBS]), "live-null")[1:]
         path.write_bytes(bad)
     attempt()
     assert path.read_bytes() == bad, "fallback writer rewrote the rejected shared ledger"
     path.write_bytes(_BOM + before)
-    result = attempt()
+    attempt()
     disk = json.loads(path.read_bytes())
     assert disk["client:other"] == initial["client:other"]
     if target == "gc":
         assert "s:old" not in disk
     else:
-        assert result["ok"] and disk["s:new"]["items"] == (
-            [] if target == "session" else [{"id": 2, "kind": "open", "text": "new", "t": T0}])
+        assert [o["tool"] for o in disk["s:new"]["obs"]] == ["terminal"]
 
 
 @pytest.mark.parametrize("sid", ["iris", "iris/raw"], ids=["s", "h"])
 @pytest.mark.parametrize("case", ["fallback-same", "fallback-other", "files-same",
-                                  "files-other", "fallback-gc", "fallback-two-adds"])
+                                  "files-other", "fallback-gc"])
 def test_process_overlap_preserves_acknowledged_ledger(env, tmp_path, monkeypatch, sid, case):
     if os.name != "posix":
         return  # This probes the POSIX file-backed contract.
@@ -111,7 +115,6 @@ def test_process_overlap_preserves_acknowledged_ledger(env, tmp_path, monkeypatc
     files = _ledger(ctx).files
     path = files.path(key) if files_mode else ctx.state.path
     gc = case == "fallback-gc"
-    two_adds = case == "fallback-two-adds"
     client = {"client:other": [1.0, -0.0]}
     original = _rec(T0 - 40 * 86400 if gc else T0, host_number=float("nan"))
     ctx.state.path.write_text(json.dumps(client if files_mode else {**client, key: original}))
@@ -124,8 +127,11 @@ def test_process_overlap_preserves_acknowledged_ledger(env, tmp_path, monkeypatc
     tick_instance = ctx.hooks["pre_llm_call"].__self__
     monkeypatch.setattr(tick, "LOCK_WAIT_S", 0)
 
-    def add(session, text):
-        return call_tool(ctx, sid=session, action="add", kind="open", text=text)
+    def observe(session, name):
+        ctx.hooks["post_tool_call"](tool_name=name, session_id=session, status="ok")
+
+    def tools(session):
+        return [o["tool"] for o in _ledger(ctx).load(session)["obs"]]
 
     process_ctx = multiprocessing.get_context("fork")
     local, remote = process_ctx.Pipe()
@@ -138,7 +144,8 @@ def test_process_overlap_preserves_acknowledged_ledger(env, tmp_path, monkeypatc
                 tick_instance._gc()
                 remote.send(key not in json.loads(path.read_bytes()))
             else:
-                remote.send(add(peer_sid, "peer"))
+                observe(peer_sid, "mcp_peer")
+                remote.send("mcp_peer" in tools(peer_sid))
 
     process = process_ctx.Process(target=peer)
     process.start()
@@ -154,13 +161,10 @@ def test_process_overlap_preserves_acknowledged_ledger(env, tmp_path, monkeypatc
             outcomes.append(local.recv())
         return data
 
-    def observe():
-        ctx.hooks["post_tool_call"](tool_name="terminal", session_id=sid, status="ok")
-
     try:
         with monkeypatch.context() as pause:
             pause.setattr(json, "load", pause_after_read)
-            first = add(sid, "first") if two_adds else observe()
+            observe(sid, "terminal")
         process.join(10)
         assert process.exitcode == 0 and len(outcomes) == 1
     finally:
@@ -177,28 +181,20 @@ def test_process_overlap_preserves_acknowledged_ledger(env, tmp_path, monkeypatc
         assert key not in store, "stale observation resurrected a GC-retired ledger"
         return
 
-    ack = outcomes[0]
+    landed = outcomes[0]
     if case == "files-same":
-        assert not ack["ok"] and "busy" in ack["error"]
-        ack = add(peer_sid, "peer")
-    assert ack == {"ok": True, "id": 1}
-    ledger = _ledger(ctx)
-    items = ledger.load(peer_sid)["items"]
-    assert any(i["id"] == 1 and i["text"] == "peer" for i in items), (
-        "stale session save lost acknowledged peer item")
-    if two_adds:
-        assert not first["ok"] and "busy" in first["error"], "stale add was acknowledged"
-        retry = add(sid, "first")
-        assert retry["ok"] and retry["id"] > 1
-        assert [(i["id"], i["text"]) for i in ledger.load(sid)["items"]] == [
-            (1, "peer"), (retry["id"], "first")]
-        store = json.loads(path.read_bytes())
-        assert store["ids:next"] == retry["id"] + 1 and store["ids:seeded"] is True
+        assert not landed, "peer observation was acknowledged while the session lock was held"
+        observe(peer_sid, "mcp_peer")
     else:
-        if case == "fallback-same" and not ledger.load(sid)["obs"]:
-            observe()  # A fail-open observation may be retried after the conflict.
-        assert [o["tool"] for o in ledger.load(sid)["obs"]] == ["terminal"]
-        assert [i["id"] for i in ledger.load(peer_sid)["items"]] == [1]
+        assert landed, "peer observation was not saved during the paused update"
+    assert "mcp_peer" in tools(peer_sid), "stale session save lost the peer observation"
+    if case in ("fallback-same", "files-same") and "terminal" not in tools(sid):
+        observe(sid, "terminal")  # A fail-open observation may be retried after the conflict.
+    if peer_sid == sid:
+        assert sorted(tools(sid)) == ["mcp_peer", "terminal"]
+    else:
+        assert tools(sid) == ["terminal"]
+        assert tools(peer_sid) == ["mcp_peer"]
 
 
 @pytest.mark.parametrize("before,after", [({}, {"s:iris": None}),
