@@ -1,6 +1,6 @@
 name: ci
 
-# Public CI on GitHub-hosted runners. Same checks as .forgejo/workflows/ci.yml.
+# Public CI on GitHub-hosted runners.
 # Actions are pinned to full commit SHAs; the tag is in the trailing comment.
 
 on:
