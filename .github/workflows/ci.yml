@@ -100,7 +100,10 @@ jobs:
           PY
 
       - name: Install and enable Tick without a terminal
-        run: bash dev/check-install.sh
+        run: |
+          # Trust the checkout at its container path because the runner owns it.
+          git config --global --add safe.directory "$PWD"
+          bash dev/check-install.sh
 
       - name: Probe model tool availability and plugin state
         run: python3 tests/probe_hermes_runtime.py
