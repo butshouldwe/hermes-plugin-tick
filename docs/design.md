@@ -31,7 +31,7 @@ default.
 | The desktop half reports the `Intl` zone to the plugin backend, which writes `PluginState('tick')` | Same store the hooks read; public surfaces only | Writing `config.yaml`; an upstream per-turn client zone |
 | The desktop half is opt-in and sends only the IANA zone name | Matches the desktop app's privacy default | Default-on |
 | Delivery is tracked per destination profile; a failure leaves no record | `ctx.rest` is profile-aware; success on one profile proves nothing about another | One global last-sent cache |
-| Provenance (`resolve_zone`) is separate from display (`client_zone`) | An override equal to home still reports `override` | One function for both |
+| Provenance (`resolve_zone`) is separate from display (`_display_zone`) | An override equal to home still reports `override` | One function for both |
 | Each zone candidate is validated on its own; expiry must be finite | A bad override never hides a valid device record; state stays strict JSON | One shared try block |
 | The previous-message gap skips the trailing current user message | Hermes passes history that already ends with the current message | Reading the last history entry |
 
