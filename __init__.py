@@ -130,6 +130,26 @@ def _resolve_tz(name: str) -> tzinfo:
             return ZoneInfo(configured)
     except Exception:
         pass
+    return _host_tz()
+
+
+def _host_tz() -> tzinfo:
+    """Load the host's transition rules when a zone name or TZif file is available."""
+    from zoneinfo import ZoneInfo
+
+    local = os.environ.get("TZ")
+    if local == "":
+        return UTC
+    if local is not None:
+        local = local.removeprefix(":")
+        if zone := _zone(local):
+            return zone
+    try:
+        if local is None or os.path.isabs(local):
+            with open(local or "/etc/localtime", "rb") as stream:
+                return ZoneInfo.from_file(stream)
+    except (OSError, ValueError):
+        pass
     return datetime.now().astimezone().tzinfo or UTC
 
 
@@ -999,15 +1019,18 @@ class Tick:
         cfg = self.cfg
         if not cfg.enabled:
             return None
-        now = _now()
-        zone = self.client_zone(now)
+        home, candidates = self._zone_candidates()
         try:
             with self.ledger.update(session_id) as data:
                 # Sample the clock in the same lock order as the session writes.
-                out = self._turn(data, model, conversation_history, _now(), zone)
+                now = _now()
+                out = self._turn(data, model, conversation_history, now,
+                                 self._display_zone(now, home, candidates))
         except Exception as exc:
             logger.debug("tick: state unavailable, clock only: %s", exc)
-            return self._turn(_empty(), model, conversation_history, _now(), zone)
+            now = _now()
+            return self._turn(_empty(), model, conversation_history, now,
+                              self._display_zone(now, home, candidates))
         self._gc()  # after the session lock is released, never inside it
         return out
 
@@ -1053,29 +1076,47 @@ class Tick:
         Each candidate is read and validated on its own, so a malformed
         higher-priority record never hides a valid lower-priority one.
         """
-        return self._resolve_zone(now, _resolve_tz(self.cfg.timezone))
+        home, candidates = self._zone_candidates()
+        return self._pick_zone(now, home, candidates)
 
-    def _resolve_zone(self, now: float, home: tzinfo):
+    def _zone_candidates(self):
+        home = _resolve_tz(self.cfg.timezone)
+        candidates = []
         if not self.cfg.client_timezone:
-            return home, "home"
+            return home, candidates
         for kind, rec in self._client_records():
             try:
                 if not isinstance(rec, dict):
                     continue
                 if kind == "override":
                     until = rec.get("until")
-                    if until is not None and not (_finite(until) and until > now):
+                    if until is not None and not _finite(until):
                         continue
+                    age = 0
                 else:
-                    seen = rec.get("seen")
-                    max_age = max(0, self.cfg.device_max_age_hours) * 3600
-                    if not (_finite(seen) and now - seen <= max_age):
+                    until = rec.get("seen")
+                    if not _finite(until):
                         continue
+                    age = max(0, self.cfg.device_max_age_hours) * 3600
                 tz = _zone(rec.get("tz"))
                 if tz is not None:
-                    return tz, kind
+                    candidates.append((tz, kind, until, age))
+                    if until is None:  # An indefinite override always wins.
+                        break
             except Exception as exc:
                 logger.debug("tick: %s record unreadable: %s", kind, exc)
+        return home, candidates
+
+    @staticmethod
+    def _pick_zone(now, home, candidates):
+        """Choose among preloaded zones using the timestamp being rendered."""
+        for tz, kind, point, age in candidates:
+            if kind == "override":
+                fresh = point is None or point > now
+            else:
+                fresh = now - point <= age
+            if fresh:
+                return tz, kind
         return home, "home"
 
     def _client_records(self):
@@ -1116,10 +1157,9 @@ class Tick:
             self._client_cache = (sig, records)
         return records
 
-    def client_zone(self, now: float):
+    def _display_zone(self, now: float, home: tzinfo, candidates):
         """Display view: (zone, source label, home zone to show or None)."""
-        home = _resolve_tz(self.cfg.timezone)
-        tz, kind = self._resolve_zone(now, home)
+        tz, kind = self._pick_zone(now, home, candidates)
         if kind == "home" or _same_zone(tz, home, now):
             return tz, "", None
         return tz, {"override": "set by you", "device": "your device"}[kind], home
