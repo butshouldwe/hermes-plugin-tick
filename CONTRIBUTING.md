@@ -35,10 +35,9 @@ Commit messages use conventional prefixes (`feat:`, `fix:`, `docs:`, `test:`,
 
 ## How your pull request lands
 
-Maintainers review and merge in our own review system, then publish the
-result to GitHub. Your commits keep your name and email as author. When the
-change lands, we close the pull request with a link to the commit on `main`.
-If we need changes, we ask on the pull request.
+Open your pull request against `main` on GitHub. A maintainer reviews and
+merges it there, preserving your authorship. If we need changes, we ask on
+the pull request.
 
 `AGENTS.md` and `docs/design.md` explain the rules the code follows. Coding
 agents should read `AGENTS.md` first.
