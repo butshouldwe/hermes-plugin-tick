@@ -775,6 +775,49 @@ def _ledger(ctx):
     return ctx.hooks["pre_llm_call"].__self__.ledger
 
 
+def test_overlapping_turn_does_not_move_session_time_back(monkeypatch, tmp_path):
+    ctx, clock = _dir_ctx(monkeypatch, tmp_path, now=T0 - 10)
+    turn(ctx)
+    ledger = _ledger(ctx)
+    files = ledger.files
+    locked = ledger._locked
+    later = T0 + 2
+    last_after_b = None
+
+    @contextlib.contextmanager
+    def interleave(key):
+        nonlocal last_after_b
+        # Finish the second turn before the first acquires the real lock.
+        monkeypatch.setattr(ledger, "_locked", locked)
+        clock.t = later
+        turn(ctx)
+        last_after_b = files.get(key)["last"]
+        with locked(key):
+            yield
+
+    clock.t = T0
+    monkeypatch.setattr(ledger, "_locked", interleave)
+    turn(ctx)
+    assert last_after_b == later
+    assert files.get("s:s1")["last"] >= later
+
+    clock.t = later + 3599
+    text = turn(ctx)
+    assert "[tick] now" in text
+    assert "reconcile: stale gap" not in text
+
+
+def test_clock_only_turn_uses_time_after_lock_timeout(env, monkeypatch):
+    ctx, clock = env(now=T0 + 59)
+
+    def timeout(_key):
+        clock.t += 5
+        raise TimeoutError("session lock timed out")
+
+    monkeypatch.setattr(_ledger(ctx), "_locked", timeout)
+    assert "2026-10-09T23:01Z" in turn(ctx)
+
+
 def _rec(touched, **kw):
     return {"touched": touched, "last": kw.pop("last", touched), "obs": [], "items": [], **kw}
 
