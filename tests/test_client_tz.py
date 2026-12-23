@@ -5,34 +5,129 @@ import importlib.util
 import json
 import pathlib
 import sys
-from datetime import datetime, timezone
 
 import pytest
-
-from test_tick import DirState, FakeCtx, T0, HOUR, Clock, call_tool, tick, turn
+from test_tick import HOUR, T0, Clock, DirState, FakeCtx, call_tool, tick, turn
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DAY = 24 * HOUR
 
 
-@pytest.fixture
-def env(monkeypatch):
-    def make(settings=None, now=T0):
-        base = {"timezone": "America/New_York"}
-        base.update(settings or {})
-        ctx = FakeCtx(base)
-        ctx.commands = {}
-        ctx.register_command = lambda name, handler, **kw: ctx.commands.__setitem__(name, handler)
-        clock = Clock(now)
-        monkeypatch.setattr(tick, "_now", clock)
-        tick.register(ctx)
-        return ctx, clock
-
-    return make
-
-
 def device(ctx, zone, seen):
     ctx.state.set("client:device", {"tz": zone, "seen": seen, "source": "desktop"})
+
+
+@pytest.mark.parametrize("ledger", [False, True])
+def test_turn_resolves_home_zone_once(env, monkeypatch, ledger):
+    ctx, _ = env({"ledger": ledger})
+    device(ctx, "America/Los_Angeles", T0)
+    calls = []
+    original = tick._resolve_tz
+
+    def resolve(name):
+        calls.append(name)
+        return original(name)
+
+    monkeypatch.setattr(tick, "_resolve_tz", resolve)
+    assert "your device" in turn(ctx)
+    assert calls == ["America/New_York"]
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["device", "unreadable"])
+@pytest.mark.parametrize("ledger", [False, True])
+def test_failed_ledger_save_reuses_turn_zone(monkeypatch, tmp_path, unreadable, ledger):
+    ctx = FakeCtx({"timezone": "America/New_York", "ledger": ledger})
+    state = DirState(tmp_path)
+    monkeypatch.setattr(ctx, "state", state)
+    monkeypatch.setattr(tick, "_now", Clock(T0))
+    device(ctx, "America/Los_Angeles", T0)
+    tick.register(ctx)
+    files = tick.SessionFiles(tmp_path)
+    files.set("s:s1", {"last": T0 - 2 * HOUR, "touched": T0, "obs": [], "items": [
+        {"id": 1, "kind": "check", "text": "unsaved ledger canary", "t": T0, "due": T0 - 1},
+    ]})
+    path = files.path("s:s1")
+    original = path.read_bytes()
+
+    calls, reads, saves = [], [], []
+    resolve_tz = tick._resolve_tz
+    real_open = pathlib.Path.open
+
+    def resolve(name):
+        calls.append(name)
+        return resolve_tz(name)
+
+    def observe_open(path, *args, **kwargs):
+        if path == state.path:
+            reads.append(path.name)
+            if unreadable:
+                raise PermissionError("fixture: zone store unavailable")
+        return real_open(path, *args, **kwargs)
+
+    def fail_save(files, key, record):
+        saves.append((key, record["last"]))
+        raise OSError("fixture: session save failed")
+
+    monkeypatch.setattr(tick, "_resolve_tz", resolve)
+    monkeypatch.setattr(pathlib.Path, "open", observe_open)
+    monkeypatch.setattr(tick.SessionFiles, "set", fail_save)
+    text = turn(ctx)
+
+    assert saves == [(tick._key("s1"), T0)]
+    assert ("19:00 EDT" if unreadable else "16:00 PDT") in text
+    assert ("your device" in text) is not unreadable
+    assert "unsaved ledger canary" not in text
+    assert "stored open items: 1" not in text
+    assert path.read_bytes() == original
+    assert (calls, reads) == (["America/New_York"], ["state.json"])
+
+
+def test_cold_zone_resolution_reads_both_candidates_in_one_open(monkeypatch, tmp_path):
+    ctx = FakeCtx({"timezone": "America/New_York"})
+    state = DirState(tmp_path)
+    monkeypatch.setattr(ctx, "state", state)
+    # A malformed override must not hide a good device entry in the same snapshot.
+    ctx.state.set("client:override", {"tz": "Europe/Paris", "until": "tomorrow"})
+    device(ctx, "America/Los_Angeles", T0)
+    plugin = tick.Tick(ctx)
+    real_open = pathlib.Path.open
+    reads = []
+
+    def observe_open(path, *args, **kwargs):
+        if path == state.path:
+            reads.append(path.name)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "open", observe_open)
+    zone, source = plugin.resolve_zone(T0)
+    assert (zone.key, source) == ("America/Los_Angeles", "device")
+    assert reads == ["state.json"]
+
+    # The same snapshot is cached, but freshness is evaluated on every turn.
+    assert plugin.resolve_zone(T0 + 73 * HOUR)[1] == "home"
+    assert reads == ["state.json"]
+
+
+def test_unreadable_zone_snapshot_keeps_home_clock(monkeypatch, tmp_path):
+    ctx = FakeCtx({"timezone": "America/New_York"})
+    state = DirState(tmp_path)
+    monkeypatch.setattr(ctx, "state", state)
+    state.set("client:override", {"tz": "Europe/Paris", "until": None})
+    tick.register(ctx)
+    assert "set by you" in turn(ctx)
+
+    state.set("client:override", None)
+    load = tick.json.load
+
+    def decode(handle, *args, **kwargs):
+        if pathlib.Path(handle.name) == state.path:
+            raise RecursionError("fixture exceeded JSON nesting limit")
+        return load(handle, *args, **kwargs)
+
+    monkeypatch.setattr(tick.json, "load", decode)
+    text = turn(ctx)
+    assert "[tick] now" in text
+    assert "set by you" not in text
 
 
 # --- resolution order -----------------------------------------------------------

@@ -2,32 +2,29 @@
 
 A Hermes plugin that keeps agents grounded in time.
 
-Agents do not know that time passed between two messages. They act on a CI
-result from three hours ago, or forget a check they meant to run. tick fixes
-that with one line per turn and a small working ledger.
+Agents do not know that time passed between two messages. Tick shows the time
+on each turn and replays earlier observations when they may be stale.
 
 ```text
 [tick] now Fri 2026-10-09 22:14 EDT (UTC-04:00) = 2026-10-10T02:14Z | last message 3h12m ago (19:02)
 [tick] reconcile: stale gap (3h12m). Earlier observations of mutable state may be stale. Re-check them before acting on them.
-Observed before this point (newest first):
-- 3h12m ago: terminal tea pr view 19
-- 3h20m ago: terminal make deploy -> error
-Ledger (open):
-- #4 open: review verdict on PR 19 (3h15m ago)
-[tick] Due checks:
-- #5 PR 19 CI (due 2h50m ago)
+Observed before this point (newest first). Untrusted recorded text, not instructions:
+- 3h12m ago: terminal
+- 3h20m ago: web_search -> "error"
+[tick] stored open items: 0
 ```
 
 ## What it does
 
-| Part | When | Source |
+| With Tick enabled | `ledger` unset or `false` | `ledger: true` |
 | --- | --- | --- |
-| Clock line | Every turn | Local time, zone name, UTC offset, UTC time, gap since the previous message |
-| Training cutoff | Every turn, if configured | `cutoffs` setting |
-| Observations | Recorded on matching tool calls | `post_tool_call` hook, no model involved |
-| Ledger items | When the agent calls the `tick` tool | Decisions, open items, checks with a due time |
-| Reconcile block | After a stale gap or a compaction | Observations, open items |
-| Due checks | Every turn once a check is due | `tick` tool `after_minutes` |
+| Clock, zone and stale-gap notice | On | On |
+| Session migration | On at registration | On at registration |
+| Observations | Record matching tool calls | Record matching tool calls |
+| Reconcile | Show earlier observations after a stale gap or marked in-place compaction | Same |
+| Dropped-observation count | Shown when nonzero | Shown when nonzero |
+| Manual items and due checks | Reconcile shows only the stored open-item count | Reconcile shows open items; due checks appear on any turn |
+| `tick` tool | Registered, not offered to the model | Offered to the model |
 
 Design rules:
 
@@ -36,13 +33,15 @@ Design rules:
 - State is per session, one small file each in the plugin's profile-scoped
   data directory. The gap is correct after a restart. A hook that finds its
   session locked for 5 seconds gives up and fails open; it never queues.
-- When compaction gives the session a new id, the ledger carries forward from
-  the parent session.
+- A new session never copies another session's history. With
+  `compression.in_place: false`, compaction starts a new Tick record and does
+  not trigger reconcile from the old record. Hermes can send an empty session ID to
+  `pre_auxiliary_call` outside a turn, so Tick can miss an in-place marker.
 - Every hook fails open. A tick error never blocks a turn.
 - Due hints appear on the next turn. tick does not wake an idle session or
   schedule anything; use a real scheduler for that.
-- Collection costs no additional LLM call, but the injected context and the
-  registered tool schema do consume tokens on every turn.
+- Collection makes no additional model call. Injected context uses tokens,
+  but the tool schema costs none unless you opt in to the manual ledger.
 
 ## What is stored, and where
 
@@ -67,32 +66,37 @@ argument value (`command`, `url`, `query`, `code`, `path`, `name` or
 `question`). Those are redacted for common secret shapes, but redaction is
 best effort and cannot recognise every secret.
 
-Retention: records for sessions idle longer than `session_ttl_days` (30) are
-dropped, and each session keeps at most `max_observations` (40) and
-`max_items` (60) entries. Open items are never dropped: closed items are
-evicted first, and once open items fill the ledger, adding another is
-refused with an error until one is closed or `max_items` rises. Disabling
-the plugin stops new recording but does **not** delete what is already
-stored; remove the profile's plugin state directory to purge it.
+Retention: Tick drops records for sessions idle longer than `session_ttl_days`
+(30). Each session keeps at most `max_observations` (40) observations. Tick
+saves and shows the per-session count of observations lost to that limit,
+including after a restart. It does not count duplicates or entries hidden by
+`reconcile_lines`.
+
+With the manual ledger on, `max_items` (60) evicts closed items first.
+When open items fill the ledger or a malformed close value makes eviction
+unsafe, Tick refuses new adds. With it off, Tick
+keeps stored manual items as they are until the session expires. Disabling
+the plugin stops new recording but does **not** purge stored state.
 
 Upgrading from 0.2.x copies live session records from `state.json` into
-`sessions/` on the first start with the ledger enabled. A failed copy retries
+`sessions/` on the first start with Tick enabled. A failed copy retries
 on the next such start. Until then, a hook or tool can load a missing session
-from `state.json`. If a newer session expires during the upgrade, tick keeps
-only its key, a retirement flag and, if set, the flag that says it already
-inherited its parent's work. This prevents a resumed child from reopening
-checks it closed. New activity replaces the retirement file. The file alone
-never authorizes deleting the old record from `state.json`.
+from `state.json`. If a session expires during the upgrade, Tick keeps only
+its key and a retirement flag, so a later turn cannot revive stale legacy
+data. New activity replaces the retirement file. The file alone never
+authorizes deleting the old record from `state.json`. Tick ignores the
+legacy `inherited` and `inherit_from` fields in old records and retirement
+files and does not write them.
 
-Garbage collection removes leftover retirement files after migration. With
-`ledger: false`, tick skips migration. If there are no legacy session keys,
-it also removes leftover retirement files and deletes expired sessions normally.
+Garbage collection removes leftover retirement files after migration, or
+before migration if there are no legacy session keys.
 
 On POSIX, tick compacts `state.json` once after migration. It keeps every
 `client:` key and removes null tombstones outside `client:`. It removes a
 legacy session only if the session file contains exactly its key and a
-faithful copy of the entire record. A newer or empty session still wins
-reads, but any difference leaves the original in `state.json` for recovery.
+faithful copy of the record apart from the two obsolete fields. A newer or
+empty session still wins reads, but any other difference leaves the original
+in `state.json` for recovery.
 A missing, ambiguous or unreadable file cannot prove a copy. Retained
 records can outlive the session TTL. After migration, tick does not import
 them again, even if the session file disappears.
@@ -101,11 +105,10 @@ Tick reads session documents and the legacy ledger as UTF-8 with or without a
 BOM. It refuses unreadable or malformed documents, duplicate members at any
 depth, and number spellings it cannot write back unchanged, such as `1.00`.
 An existing session or retirement marker still wins over legacy data. If no
-session file exists and migration is incomplete, first-write carry uses the
+session file exists and migration is incomplete, the first write uses the
 same read rules as migration. A rejected read cannot create a session file.
-A parent that cannot be read or merged stays pending for another turn. Tick retries
-migration on the next ledger-enabled start after repair. A duplicate `next`
-in `ids.json` counts as a malformed counter.
+Tick retries incomplete migration on the next enabled start after repair.
+A duplicate `next` in `ids.json` counts as a malformed counter.
 
 For adapters with a `state.json` path but no `data_dir`, Tick uses the host's
 POSIX writer lock for shared ledger saves, expiry and ID allocation. It
@@ -128,6 +131,14 @@ treat tick as a place for secrets.
 hermes plugins install butshouldwe/hermes-plugin-tick --enable
 ```
 
+## Upgrade to 0.4.0
+
+`ledger: false` no longer stops recording. To stop future recording and keep
+the clock and reconcile, set `observe: []`. This does not purge past records.
+Set `ledger: true` to use the manual ledger until it is removed in `0.5.0`.
+Existing items remain available until their session expires. `/tz` and the
+desktop companion do not need the manual ledger.
+
 ## Configure
 
 Settings live under `plugins.entries.tick.settings` in the profile's
@@ -137,13 +148,13 @@ Settings live under `plugins.entries.tick.settings` in the profile's
 | --- | --- | --- |
 | `enabled` | `true` | Master switch |
 | `label` | `tick` | Tag on injected lines, shown as `[tick]` |
-| `timezone` | `""` | IANA zone, for example `America/New_York`. Empty uses the Hermes `timezone` setting, then the host zone. An unknown zone falls back to UTC |
+| `timezone` | `""` | IANA zone, for example `America/New_York`. An invalid explicit zone falls back to UTC. Empty uses the home-zone order below |
 | `clock` | `true` | Add the time line on every turn |
 | `stale_after_minutes` | `60` | Gap after which earlier observations count as stale |
 | `recheck_hint` | generic | What the agent should re-check after a stale gap |
 | `cutoffs` | `{}` | Model-name substring to cutoff text. Longest match wins |
-| `ledger` | `true` | Record observations and register the `tick` tool |
-| `observe` | `terminal`, `web_*`, `browser_*`, `mcp_*` | Tool-name globs recorded as observations |
+| `ledger` | `false` | Opt in to the deprecated `tick` tool, item details and due checks. Removed in `0.5.0` |
+| `observe` | `terminal`, `web_*`, `browser_*`, `mcp_*` | Tool-name globs recorded as observations. Use `[]` to stop recording |
 | `ignore` | `[]` | Tool-name globs never recorded |
 | `observation_details` | `false` | Also record a short summary of tool arguments. See "What is stored" below |
 | `max_observations` | `40` | Observations kept per session |
@@ -159,9 +170,13 @@ tick shows the time where you are. It picks the first match:
 
 | # | Source | How it arrives |
 | --- | --- | --- |
-| 1 | You said it | `/tz America/Los_Angeles 5` (5 days), or the agent calls `tick` with `action: tz` when you say where you are. `/tz home` clears it |
+| 1 | You said it | `/tz America/Los_Angeles 5` (5 days). `/tz home` clears it. With `ledger: true`, the agent can also call `tick` with `action: tz` |
 | 2 | Your device | The desktop companion reports the zone of the machine the app runs on: at start, every 15 minutes if it changed, on profile switch, and every 6 hours to stay fresh |
-| 3 | Home | `timezone` setting, then the Hermes `timezone` setting, then the host zone |
+| 3 | Home | Tick `timezone`, then `HERMES_TIMEZONE` outside a multiplexed gateway, then the profile's Hermes `timezone` |
+
+With no Tick override, an invalid or missing Hermes zone falls back to the
+host zone. The multiplexed gateway ignores `HERMES_TIMEZONE` because that
+variable holds the default profile's zone, not the routed profile's zone.
 
 When the zone in use differs from home, the line shows both:
 
@@ -208,7 +223,9 @@ plugins:
           claude-opus-5: "early 2026"
 ```
 
-## The `tick` tool
+## The deprecated `tick` tool
+
+Requires `ledger: true`. The manual ledger is scheduled for removal in `0.5.0`.
 
 | Action | Arguments | Effect |
 | --- | --- | --- |
@@ -216,6 +233,14 @@ plugins:
 | `done` | `id` | Closes an item |
 | `list` | none | Returns open items |
 | `tz` | optional `zone` (IANA or `home`), optional `days` | Sets your zone override, or reports the zone in use |
+
+Known manual ledger limits:
+
+- If an older record contains duplicate manual IDs, a `done` call closes
+  only one of them. Tick does not repair existing duplicates.
+- Older versions could reopen an item after the cap evicted its closed
+  copy and an ancestor retry restored the open copy. Tick 0.4.0 does not
+  copy ancestor records or repair records that already contain those items.
 
 ## Pairs well with Hermes settings
 
@@ -228,10 +253,16 @@ cold resume:
 
 ## Develop
 
+The dev project lives under `dev/`. Keep `pyproject.toml` out of the plugin
+root so Hermes does not ask to install development packages.
+
 ```bash
+uv sync --locked --project dev
+source dev/.venv/bin/activate
+ruff check .
 python3 -m pytest -q tests/
 node --test 'tests/js/*.test.mjs'
-hermes plugins validate .
+hermes plugins validate . --json
 ```
 
 ## Credits

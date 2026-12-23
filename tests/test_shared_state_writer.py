@@ -23,13 +23,21 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
-
-from test_tick import (Clock, DirState, FakeCtx, FileState, HOUR, T0, _ledger, _rec,
-                       call_tool, env, tick, turn)
+from test_tick import (
+    T0,
+    Clock,
+    DirState,
+    FakeCtx,
+    FileState,
+    _ledger,
+    _rec,
+    call_tool,
+    tick,
+    turn,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 migration = importlib.import_module("tick_under_test.migration")
@@ -153,7 +161,8 @@ def _wire(obj):
 
 def _seed_case(root, files, case):
     key = tick._key("parent")
-    high = lambda text: text + SURROGATE
+    def high(text):
+        return text + SURROGATE
     target = None
     if case == "expired-mixed":
         legacy = {
@@ -205,7 +214,7 @@ def test_retained_surrogates_no_longer_block_dashboard_or_tz_writes(
     state.path.parent.mkdir(parents=True, exist_ok=True)
     state.path.write_bytes(json.dumps(legacy, ensure_ascii=True).encode("utf-8"))
     recorded = state if files else state.pathless()
-    ctx = FakeCtx({"timezone": "UTC", "observe": ["*"], "observation_details": True})
+    ctx = FakeCtx({"timezone": "UTC", "observe": ["*"], "observation_details": True, "ledger": True})
     ctx.state = recorded
     monkeypatch.setattr(tick, "_now", lambda: T0)
     assert tick.register(ctx) is None
@@ -596,7 +605,7 @@ def test_shared_writer_uses_host_format_and_host_get_roundtrips_surrogates(tmp_p
     raw = path.read_bytes()
     assert raw == _wire(expected)
     raw.decode("utf-8")
-    assert "😀".encode("utf-8") in raw and "café 🐈".encode("utf-8") in raw
+    assert "😀".encode() in raw and "café 🐈".encode() in raw
     assert b"\\ud800" in raw and b"\\udfff" in raw
     assert b"\\u00e9" not in raw
     state = HostState(tmp_path)

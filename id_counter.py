@@ -16,10 +16,9 @@ from __future__ import annotations
 
 import logging
 import pathlib
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
-from . import (_bounded, _now, _present, _read_json_object, _write_json,
-               _write_shared_json)
+from . import _bounded, _now, _present, _read_json_object, _write_json, _write_shared_json
 from .migration import _read_store, locked_store
 
 logger = logging.getLogger(__name__)
@@ -33,7 +32,7 @@ def _valid_id(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v > 0
 
 
-def _read_ids(root: pathlib.Path) -> Tuple[bool, Optional[int]]:
+def _read_ids(root: pathlib.Path) -> tuple[bool, int | None]:
     """(exists, next) for ``ids.json``; next is None when the file is malformed.
     An I/O error other than a missing file raises."""
     try:
@@ -82,7 +81,7 @@ class IdCounter:
     def __init__(self, ledger: Any):
         self.ledger = ledger
 
-    def seed(self, legacy: Dict[str, Any]) -> None:
+    def seed(self, legacy: dict[str, Any]) -> None:
         """Write ``ids.json`` once, from the 0.2.x counter. Call under the ids lock.
 
         A no-op once ``ids.json`` or the seed mark exists, so a lost counter is
@@ -98,13 +97,17 @@ class IdCounter:
             logger.warning("tick: ids:next is malformed; item adds refuse until %s is set",
                            files.root / "ids.json")
             return
-        records = [v for k, v in legacy.items() if k.startswith(("s:", "h:"))]
+        records = [v for k, v in legacy.items() if k.startswith(("s:", "h:")) and v is not None]
+        if old is None and any(not isinstance(rec, dict) or not isinstance(rec.get("items"), list)
+                               for rec in records):
+            logger.warning("tick: legacy item IDs are unknown; item adds refuse until legacy "
+                           "data is repaired before migration completes or ids.json is set")
+            return
         _write_json(files.root / "ids.json", {"next": _high_water(records, old)})
         _mark_seeded(files)
 
-    def allocate(self, data: Dict[str, Any]) -> int:
-        """Next profile-wide item id. Ids are unique across sessions, so inheritance
-        after compaction never has to renumber an id the agent already saw.
+    def allocate(self, data: dict[str, Any]) -> int:
+        """Next profile-wide item id. Ids are unique across sessions.
         Called inside the session lock; the process lock file (when present)
         also serializes other processes."""
         state = self.ledger.ctx.state
@@ -157,7 +160,7 @@ class IdCounter:
             raise ValueError("tick: ids:next is missing or malformed; refusing to allocate an id")
         return max(nxt, own)
 
-    def _legacy_store(self) -> Dict[str, Any]:
+    def _legacy_store(self) -> dict[str, Any]:
         """The whole 0.2.x shared store, {} when absent. A read error raises."""
         path = getattr(self.ledger.ctx.state, "path", None)
         # First add must not seed from a document that migration would reject.

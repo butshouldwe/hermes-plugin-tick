@@ -15,8 +15,7 @@ import pathlib
 import stat
 
 import pytest
-
-from test_tick import DirState, FileState, T0, _ledger, _rec, call_tool, env, tick
+from test_tick import T0, DirState, FileState, _ledger, _rec, call_tool, tick
 
 WARNING = ("tick: ledger saved, but the directory sync failed; "
            "the latest write may not survive a crash")
@@ -352,9 +351,8 @@ def test_files_mode_lock_close_failure_after_save_acknowledges_the_add(
 def test_lock_close_failure_does_not_replace_an_error_in_flight(tmp_path, monkeypatch):
     lock = tmp_path / ".state.json.lock"
     _close_failing_lock(monkeypatch, tmp_path, call=1)
-    with pytest.raises(ValueError, match="original failure"):
-        with tick._bounded("tick:test-original-error", lock):
-            raise ValueError("original failure")
+    with pytest.raises(ValueError, match="original failure"), tick._bounded("tick:test-original-error", lock):
+        raise ValueError("original failure")
 
 
 @pytest.mark.parametrize("dir_fsync_fails", [False, True], ids=["synced", "unsynced"])

@@ -1,6 +1,7 @@
 """Behaviour tests for tick. Each test fails if the feature it names is removed."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -8,7 +9,7 @@ import pathlib
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -29,7 +30,7 @@ def _load():
 tick = _load()
 
 # 2026-10-09 23:00:00 UTC == 19:00 EDT (UTC-04:00, daylight time)
-T0 = datetime(2026, 10, 9, 23, 0, tzinfo=timezone.utc).timestamp()
+T0 = datetime(2026, 10, 9, 23, 0, tzinfo=UTC).timestamp()
 MIN = 60.0
 HOUR = 3600.0
 
@@ -51,6 +52,7 @@ class FakeCtx:
         self.state = FakeState()
         self.hooks = {}
         self.tools = {}
+        self.commands = {}
 
     def get_config(self, key, default=None):
         return self.settings.get(key, default)
@@ -72,20 +74,6 @@ class Clock:
 
     def __call__(self):
         return self.t
-
-
-@pytest.fixture
-def env(monkeypatch):
-    def make(settings=None, now=T0):
-        base = {"timezone": "America/New_York"}
-        base.update(settings or {})
-        ctx = FakeCtx(base)
-        clock = Clock(now)
-        monkeypatch.setattr(tick, "_now", clock)
-        tick.register(ctx)
-        return ctx, clock
-
-    return make
 
 
 def turn(ctx, sid="s1", model="claude-opus-5-5", parent="", history=None):
@@ -143,7 +131,7 @@ def test_clock_line_uses_configured_timezone_with_utc_offset(env):
 
 
 def test_clock_handles_standard_time_offset(env):
-    winter = datetime(2026, 1, 15, 17, 30, tzinfo=timezone.utc).timestamp()
+    winter = datetime(2026, 1, 15, 17, 30, tzinfo=UTC).timestamp()
     ctx, _ = env(now=winter)
     assert "12:30 EST (UTC-05:00)" in turn(ctx)
 
@@ -180,7 +168,7 @@ def test_gap_survives_restart_through_plugin_state(env, monkeypatch):
 
 
 def test_gap_falls_back_to_history_timestamps_when_state_is_empty(env):
-    ctx, clock = env()
+    ctx, _clock = env()
     # Host shape: the history passed to pre_llm_call ends with the current message.
     history = [
         {"role": "user", "content": "x", "timestamp": T0 - 26 * HOUR - 60},
@@ -332,13 +320,122 @@ def test_tick_tool_calls_are_not_observations(env):
     assert "Observed" not in turn(ctx)
 
 
-def test_ledger_off_records_nothing(env):
-    ctx, clock = env({"ledger": False})
-    turn(ctx)
-    tool(ctx, "terminal", {"command": "tea pr view 19"})
-    clock.t += 3 * HOUR
-    assert "tea pr view" not in turn(ctx)
-    assert "tick" not in ctx.tools
+@pytest.mark.parametrize("ledger", [None, False, True], ids=["unset", "false", "true"])
+def test_ledger_setting_only_controls_manual_items_and_tool(monkeypatch, tmp_path, caplog, ledger):
+    settings = {"max_observations": 2}
+    if ledger is not None:
+        settings["ledger"] = ledger
+    before = T0 - 3 * HOUR
+    items = [_item(1, "open", "stored open task"),
+             _item(2, "check", "stored due task", due=before),
+             _item(3, "open", "stored closed task", done=True)]
+    legacy = {"s:s1": _rec(before, items=items)}
+    ctx, clock = _dir_ctx(monkeypatch, tmp_path, legacy, now=before,
+                          manual_default=False, settings=settings)
+    store = _ledger(ctx).files
+    assert store.get("s:s1") == legacy["s:s1"], "enabled registration must migrate"
+    assert "tick" in ctx.tools, "validator requires the tool to register"
+    assert ctx.tools["tick"][3]["check_fn"]() is (ledger is True)
+    assert "tz" in ctx.commands
+
+    for tool_name in ("terminal", "web_search", "browser_click"):
+        clock.t += MIN
+        tool(ctx, tool_name, {"command": "private argument marker"}, status="error")
+    row = store.get("s:s1")
+    assert row["obs"] == [
+        {"t": before + 2 * MIN, "tool": "web_search", "status": "error"},
+        {"t": before + 3 * MIN, "tool": "browser_click", "status": "error"},
+    ]
+    assert row["obs_dropped"] == 1
+    assert "private argument marker" not in store.path("s:s1").read_text()
+
+    clock.t = T0
+    text = turn(ctx)
+    assert "Fri 2026-10-09 19:00 EDT (UTC-04:00)" in text
+    assert "reconcile: stale gap (3h00m)" in text
+    assert "Observed before this point" in text and "browser_click" in text and "web_search" in text
+    assert "observations dropped (storage limit): 1" in text
+    assert "private argument marker" not in text and "stored closed task" not in text
+    if ledger is True:
+        assert "Ledger (open)" in text and "stored open task" in text
+        assert "Due checks" in text and "stored due task" in text
+        assert "stored open items:" not in text
+    else:
+        assert text.splitlines().count("[tick] stored open items: 2") == 1
+        for hidden in ("Ledger (open)", "Due checks", "stored open task", "stored due task"):
+            assert hidden not in text
+    warnings = [r.message for r in caplog.records if "deprecated" in r.message]
+    assert len(warnings) == int(ledger is True)
+    if warnings:
+        assert "0.5.0" in warnings[0]
+    assert "deprecated" not in text and "0.5.0" not in text
+
+
+def test_manual_opt_in_requires_a_boolean(monkeypatch, tmp_path):
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": "false"})
+    assert ctx.tools["tick"][3]["check_fn"]() is False
+
+
+@pytest.mark.parametrize("ledger", [False, True])
+def test_empty_observe_records_nothing(monkeypatch, tmp_path, ledger):
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": ledger, "observe": []})
+    tool(ctx, "terminal", {"command": "not stored"})
+    assert not _ledger(ctx).files.path("s:s1").exists()
+
+
+def test_manual_handler_refuses_while_off_without_writing(monkeypatch, tmp_path):
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, {"s:s1": _rec(T0)}, settings={"ledger": False})
+
+    def snapshot():
+        return {path.relative_to(tmp_path): path.read_bytes()
+                for path in tmp_path.rglob("*") if path.is_file()}
+
+    before = snapshot()
+    for args in ({"action": "add", "kind": "open", "text": "must not write"},
+                 {"action": "done", "id": 1}, {"action": "list"},
+                 {"action": "tz", "zone": "Europe/Paris"}):
+        assert call_tool(ctx, **args)["ok"] is False
+    assert snapshot() == before
+
+
+def test_master_switch_stops_migration_and_hooks(monkeypatch, tmp_path, caplog):
+    legacy = {"s:s1": _rec(T0)}
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, legacy, settings={"enabled": False})
+    assert turn(ctx) == ""
+    tool(ctx, "terminal", {"command": "not stored"})
+    ctx.hooks["pre_auxiliary_call"](aux_task="compress", session_id="s1")
+    assert "tick" not in ctx.tools and "tz" not in ctx.commands
+    assert sorted(path.name for path in ctx.state.data_dir.iterdir()) == ["state.json"]
+    assert json.loads(ctx.state.path.read_text()) == legacy
+    assert not any("deprecated" in r.message for r in caplog.records)
+
+
+def test_disabled_manual_items_survive_a_turn_and_respect_ttl(monkeypatch, tmp_path):
+    items = [_item(1, "open", "keep open"), _item(2, "open", "keep closed", done=True)]
+    ctx, clock = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": False, "max_items": 1})
+    store = _ledger(ctx).files
+    store.set("s:s1", _rec(T0, items=items))
+    store.set("s:idle", _rec(T0 - 29 * 86400, items=[_item(3, "open", "idle")]))
+    clock.t += 2 * 86400
+    text = turn(ctx)
+    assert "[tick] stored open items: 1" in text and "keep open" not in text
+    assert store.get("s:s1")["items"] == items
+    assert not store.path("s:idle").exists()
+    ctx.settings["ledger"] = True
+    tick.register(ctx)
+    clock.t += 2 * HOUR
+    assert "keep open" in turn(ctx)
+
+
+def test_invalid_manual_collection_does_not_stop_observation_replay(monkeypatch, tmp_path):
+    ctx, _ = _dir_ctx(monkeypatch, tmp_path, settings={"ledger": False})
+    store = _ledger(ctx).files
+    before = T0 - 3 * HOUR
+    store.set("s:s1", _rec(before, items=True,
+                          obs=[{"t": before, "tool": "web_good", "status": "ok"}]))
+    text = turn(ctx)
+    assert "[tick] stored open items: unknown" in text and "web_good" in text
+    assert store.get("s:s1")["items"] is True
 
 
 # --- ledger: commitments (tick tool) ---------------------------------------------
@@ -400,16 +497,24 @@ def test_sessions_are_isolated(env):
 # --- compaction re-grounding ---------------------------------------------------
 
 
-def test_compaction_triggers_reconcile_on_next_turn_only(env):
-    ctx, clock = env()
+@pytest.mark.parametrize("ledger", [None, False, True], ids=["unset", "false", "true"])
+def test_compaction_triggers_reconcile_on_next_turn_only(monkeypatch, tmp_path, ledger):
+    settings = {} if ledger is None else {"ledger": ledger}
+    legacy = {"s:s1": _rec(T0, items=[_item(1, "decision", "Ship v0.1 first")])}
+    ctx, clock = _dir_ctx(monkeypatch, tmp_path, legacy, manual_default=False, settings=settings)
     turn(ctx)
-    call_tool(ctx, action="add", kind="decision", text="Ship v0.1 first")
+    tool(ctx, "mcp_before_compaction", {"command": "private argument"})
     ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="s1")
-    clock.t += 1 * MIN
+    clock.t += MIN
     text = turn(ctx)
-    assert "compacted" in text and "Ship v0.1 first" in text
-    clock.t += 1 * MIN
-    assert "Ship v0.1 first" not in turn(ctx)
+    assert "reconcile: context was compacted" in text and "mcp_before_compaction" in text
+    assert ("Ship v0.1 first" in text) is (ledger is True)
+    assert ("stored open items: 1" in text) is (ledger is not True)
+    assert "private argument" not in text
+    clock.t += MIN
+    afterward = turn(ctx)
+    assert "reconcile:" not in afterward and "mcp_before_compaction" not in afterward
+    assert "Ship v0.1 first" not in afterward
 
 
 def test_other_aux_tasks_do_not_trigger_reconcile(env):
@@ -421,23 +526,11 @@ def test_other_aux_tasks_do_not_trigger_reconcile(env):
     assert "Ship v0.1 first" not in turn(ctx)
 
 
-def test_ledger_carries_into_child_session_after_rotation(env):
-    ctx, clock = env()
-    turn(ctx, sid="old")
-    call_tool(ctx, sid="old", action="add", kind="open", text="carry me")
-    ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="old")
-    clock.t += 1 * MIN
-    text = turn(ctx, sid="new", parent="old")
-    assert "carry me" in text
-    assert "last message 1m ago" in text
-    assert call_tool(ctx, sid="new", action="list")["items"][0]["text"] == "carry me"
-
-
 # --- fail-open ----------------------------------------------------------------
 
 
 def test_hooks_fail_open_on_broken_state(env):
-    ctx, clock = env()
+    ctx, _clock = env()
 
     def boom(*a, **k):
         raise RuntimeError("disk gone")
@@ -482,10 +575,8 @@ class RacyState(FakeState):
 
     def get(self, key, default=None):
         snap = super().get(key, default)
-        try:
+        with contextlib.suppress(Exception):  # serialized callers never meet
             self.barrier.wait()
-        except Exception:
-            pass  # serialized callers never meet: proceed
         return snap
 
 
@@ -512,28 +603,21 @@ def test_concurrent_observations_and_adds_all_survive(env):
     assert sorted(i["id"] for i in data["items"]) == [1, 2]
 
 
-def test_inheritance_keeps_child_entries_written_before_first_turn(env):
+def test_child_keeps_own_entries_written_before_first_turn(env):
     ctx, clock = env({"observation_details": True})
     turn(ctx, sid="old")
     call_tool(ctx, sid="old", action="add", kind="open", text="parent item")
     ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="old")
     tool(ctx, "terminal", {"command": "child obs"}, sid="new")
     call_tool(ctx, sid="new", action="add", kind="check", text="child check", after_minutes=0)
+    ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="new")
     clock.t += 60
     text = turn(ctx, sid="new", parent="old")
-    assert "parent item" in text and "child obs" in text and "child check" in text
+    assert "parent item" not in text and "child obs" in text and "child check" in text
     items = call_tool(ctx, sid="new", action="list")["items"]
-    assert sorted(i["id"] for i in items) == [1, 2]
+    assert sorted(i["id"] for i in items) == [2]
     assert call_tool(ctx, sid="new", action="add", kind="open", text="next")["id"] == 3
 
-
-def test_inheritance_happens_once(env):
-    ctx, clock = env()
-    turn(ctx, sid="old")
-    call_tool(ctx, sid="old", action="add", kind="open", text="once")
-    turn(ctx, sid="new", parent="old")
-    turn(ctx, sid="new", parent="old")
-    assert [i["text"] for i in call_tool(ctx, sid="new", action="list")["items"]] == ["once"]
 
 
 def test_hashed_and_raw_session_keys_cannot_alias():
@@ -551,8 +635,8 @@ def test_master_switch_disables_tool(env):
     assert json.loads(handler({"action": "add", "kind": "open", "text": "x"}, session_id="s1"))["ok"] is False
 
 
-def test_acknowledged_child_id_survives_inheritance(env):
-    """Review regression: done(id) after inheritance must close the item that add returned."""
+def test_child_closes_only_its_own_item_by_id(env):
+    """A child can close an item by its own ID without changing the parent."""
     ctx, clock = env()
     turn(ctx, sid="old")
     parent_id = call_tool(ctx, sid="old", action="add", kind="open", text="parent obligation")["id"]
@@ -562,9 +646,12 @@ def test_acknowledged_child_id_survives_inheritance(env):
     assert child_id != parent_id
     clock.t += 60
     turn(ctx, sid="new", parent="old")
+    assert not call_tool(ctx, sid="new", action="done", id=parent_id)["ok"]
     assert call_tool(ctx, sid="new", action="done", id=child_id)["ok"]
     open_items = call_tool(ctx, sid="new", action="list")["items"]
-    assert [(i["id"], i["text"]) for i in open_items] == [(parent_id, "parent obligation")]
+    assert open_items == []
+    assert call_tool(ctx, sid="old", action="list")["items"][0]["id"] == parent_id
+
 
 
 # housekeeping ----------------------------------------------------------------------
@@ -595,7 +682,7 @@ class FileState:
 
 
 def _gc_env(env, tmp_path, fresh=200, expired=3):
-    ctx, clock = env(now=T0)
+    ctx, _clock = env(now=T0)
     st = FileState(tmp_path / "state.json")
     old = T0 - 31 * 86400
     data = {f"s:fresh{i}": {"touched": T0 - HOUR} for i in range(fresh)}
@@ -669,10 +756,14 @@ class DirState(FileState):
         os.replace(tmp, self.path)
 
 
-def _dir_ctx(monkeypatch, tmp_path, legacy=None, now=T0):
+def _dir_ctx(monkeypatch, tmp_path, legacy=None, now=T0, *, manual_default=True, settings=None):
     clock = Clock(now)
     monkeypatch.setattr(tick, "_now", clock)
-    ctx = FakeCtx({"timezone": "America/New_York"})
+    config = {"timezone": "America/New_York"}
+    if manual_default:
+        config["ledger"] = True  # Older storage tests exercise manual writes and renders.
+    config.update(settings or {})
+    ctx = FakeCtx(config)
     ctx.state = DirState(tmp_path / "plugin-data")
     if legacy:
         ctx.state.path.write_text(json.dumps(legacy))
@@ -686,6 +777,10 @@ def _ledger(ctx):
 
 def _rec(touched, **kw):
     return {"touched": touched, "last": kw.pop("last", touched), "obs": [], "items": [], **kw}
+
+
+def _item(id_, kind, text, **kw):
+    return {"id": id_, "kind": kind, "text": text, "t": T0, **kw}
 
 
 def _ordered_gc_env(env, monkeypatch, tmp_path, backend, records):
@@ -863,6 +958,67 @@ def test_files_gc_keeps_a_session_touched_after_the_scan(monkeypatch, tmp_path):
     assert seen and files.get("s:old0") is not None
 
 
+def test_files_gc_prefilters_only_verified_recent_files(monkeypatch, tmp_path):
+    ctx, clock = _dir_ctx(monkeypatch, tmp_path)
+    plugin = ctx.hooks["pre_llm_call"].__self__
+    files = plugin.ledger.files
+    cutoff = clock.t - 30 * 86400
+    mtimes = {
+        "s:fresh": clock.t - HOUR,
+        "s:margin": cutoff - HOUR + 1,
+        "s:boundary": cutoff - HOUR,
+        "s:future": clock.t + HOUR,
+        "s:stat-error": clock.t - HOUR,
+        "s:restored": clock.t - HOUR,
+    }
+    for key, mtime in mtimes.items():
+        files.set(key, _rec(cutoff + HOUR))
+        os.utime(files.path(key), (mtime, mtime))
+    plugin._gc_files(files)  # establish what the file contents say, not what mtime suggests
+
+    for key in ("s:restored", "s:copied"):
+        files.set(key, _rec(cutoff - 1))
+        os.utime(files.path(key), (clock.t - HOUR, clock.t - HOUR))
+    files.set("s:unknown", _rec(False))
+    os.utime(files.path("s:unknown"), (cutoff - HOUR, cutoff - HOUR))
+    files.retire("s:tombstone")
+    os.utime(files.path("s:tombstone"), (clock.t - HOUR, clock.t - HOUR))
+
+    original_read, original_scan = tick.SessionFiles.read, os.scandir
+    reads = set()
+
+    def read(path):
+        reads.add(pathlib.Path(path).name)
+        return original_read(path)
+
+    class UnreadableStat:
+        def __init__(self, entry):
+            self.name, self.path = entry.name, entry.path
+
+        def stat(self, **kwargs):
+            raise PermissionError("fixture cannot stat this file")
+
+    def scan(path):
+        with original_scan(path) as entries:
+            failing = files.path("s:stat-error").name
+            return [UnreadableStat(e) if e.name == failing else e for e in entries]
+
+    monkeypatch.setattr(tick.SessionFiles, "read", staticmethod(read))
+    monkeypatch.setattr(tick.os, "scandir", scan)
+    plugin._gc_files(files)
+    parsed = {"s:boundary", "s:future", "s:stat-error", "s:restored",
+              "s:copied", "s:unknown", "s:tombstone"}
+    assert reads == {files.path(key).name for key in parsed}
+    assert all(files.get(key) is not None for key in ("s:fresh", "s:margin", "s:unknown"))
+    assert all(not files.path(key).exists() for key in ("s:restored", "s:copied", "s:tombstone"))
+
+    # A cached age must still expire at the current cutoff on the next pass.
+    clock.t += HOUR + 1
+    plugin._gc_files(files)
+    assert files.get("s:fresh") is None
+    assert files.get("s:unknown") == _rec(False)
+
+
 def test_zone_cache_rereads_after_the_store_file_changes(monkeypatch, tmp_path):
     ctx, _ = _dir_ctx(monkeypatch, tmp_path)
     assert "set by you" not in turn(ctx, sid="z")
@@ -948,67 +1104,6 @@ def test_a_disabled_plugin_does_not_migrate(monkeypatch, tmp_path):
     assert not (tmp_path / "plugin-data" / "sessions").exists()
 
 
-# round 4: inheritance names its parents
-
-
-def _torn(ctx, sid):
-    path = _ledger(ctx).files.path("s:" + sid)
-    good = path.read_bytes()
-    path.write_bytes(b"{torn")
-    return lambda: path.write_bytes(good)
-
-
-def test_an_unreadable_parent_defers_inheritance_until_it_reads(monkeypatch, tmp_path):
-    ctx, clock = _dir_ctx(monkeypatch, tmp_path)
-    call_tool(ctx, sid="parent", action="add", kind="open", text="parent obligation")
-    heal = _torn(ctx, "parent")
-    turn(ctx, sid="child", parent="parent")
-    assert _ledger(ctx).files.get("s:child")["inherit_from"] == ["parent"]
-    heal()
-    clock.t += MIN
-    turn(ctx, sid="child", parent="parent")
-    rec = _ledger(ctx).files.get("s:child")
-    assert "inherit_from" not in rec and [i["text"] for i in rec["items"]] == ["parent obligation"]
-
-
-def test_a_deferred_inheritance_retries_without_the_parent_id(monkeypatch, tmp_path):
-    ctx, clock = _dir_ctx(monkeypatch, tmp_path)
-    call_tool(ctx, sid="parent", action="add", kind="open", text="parent obligation")
-    heal = _torn(ctx, "parent")
-    turn(ctx, sid="child", parent="parent")
-    heal()
-    clock.t += MIN
-    turn(ctx, sid="child")  # the host does not repeat parent_session_id
-    rec = _ledger(ctx).files.get("s:child")
-    assert [i["text"] for i in rec["items"]] == ["parent obligation"]
-
-
-def test_rotating_while_pending_keeps_the_grandparents_obligations(monkeypatch, tmp_path):
-    ctx, clock = _dir_ctx(monkeypatch, tmp_path)
-    call_tool(ctx, sid="a", action="add", kind="open", text="grandparent obligation")
-    heal = _torn(ctx, "a")
-    turn(ctx, sid="b", parent="a")
-    call_tool(ctx, sid="b", action="add", kind="open", text="child obligation")
-    clock.t += MIN
-    turn(ctx, sid="c", parent="b")  # b compacts into c while a is still unreadable
-    assert _ledger(ctx).files.get("s:c")["inherit_from"] == ["a"]
-    heal()
-    clock.t += MIN
-    turn(ctx, sid="c")
-    rec = _ledger(ctx).files.get("s:c")
-    assert sorted(i["text"] for i in rec["items"]) == ["child obligation", "grandparent obligation"]
-    assert "inherit_from" not in rec
-
-
-def test_an_inheritance_cycle_terminates(monkeypatch, tmp_path):
-    ctx, clock = _dir_ctx(monkeypatch, tmp_path)
-    files = _ledger(ctx).files
-    files.set("s:x", {**tick._empty(), "last": T0, "inherit_from": ["y"]})
-    files.set("s:y", {**tick._empty(), "last": T0, "inherit_from": ["x"]})
-    turn(ctx, sid="z", parent="x")
-    assert "inherit_from" not in files.get("s:z")
-
-
 # --- state internals ------------------------------------------------------------
 
 
@@ -1055,9 +1150,8 @@ def test_an_interrupted_acquire_drops_the_pool_reference(monkeypatch):
         entry = [ExplodingLock(), 0]
         with tick._THREAD_LOCKS_GUARD:
             tick._THREAD_LOCKS["tick:test:boom"] = entry
-        with pytest.raises(Interrupted):
-            with tick._bounded("tick:test:boom", None, wait=1):
-                pass
+        with pytest.raises(Interrupted), tick._bounded("tick:test:boom", None, wait=1):
+            pass
         assert entry[1] == 0
         assert "tick:test:boom" not in tick._THREAD_LOCKS
     finally:

@@ -7,9 +7,8 @@ import json
 import sys
 
 import pytest
-
 import test_migration
-from test_tick import FileState, T0, _dir_ctx, _ledger, _rec, call_tool, env, tick
+from test_tick import T0, FileState, _dir_ctx, _ledger, _rec, call_tool, tick
 
 
 @pytest.mark.parametrize("bad", [7, True, 2.5])
@@ -309,7 +308,7 @@ def test_only_an_unambiguous_document_proves_a_copy(monkeypatch, tmp_path, sid, 
 def test_unsafe_shared_input_stops_before_writes(monkeypatch, tmp_path, premarked, field):
     ctx = test_migration.FakeCtx({"timezone": "America/New_York"})
     state = test_migration.DirState(tmp_path)
-    setattr(ctx, "state", state)
+    ctx.state = state
     monkeypatch.setattr(tick, "_now", test_migration.Clock(T0))
     files = tick.SessionFiles(tmp_path)
     marker = files.dir / test_migration.migration.MIGRATED
