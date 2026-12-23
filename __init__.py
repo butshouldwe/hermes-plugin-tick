@@ -1003,10 +1003,11 @@ class Tick:
         zone = self.client_zone(now)
         try:
             with self.ledger.update(session_id) as data:
-                out = self._turn(data, model, conversation_history, now, zone)
+                # Sample the clock in the same lock order as the session writes.
+                out = self._turn(data, model, conversation_history, _now(), zone)
         except Exception as exc:
             logger.debug("tick: state unavailable, clock only: %s", exc)
-            return self._turn(_empty(), model, conversation_history, now, zone)
+            return self._turn(_empty(), model, conversation_history, _now(), zone)
         self._gc()  # after the session lock is released, never inside it
         return out
 
