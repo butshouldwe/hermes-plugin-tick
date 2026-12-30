@@ -23,12 +23,26 @@ export function currentProfile() {
   }
 }
 
+// Desktop forwards HTTP errors as "status: body", sometimes with an IPC prefix.
+function failureMessage(error) {
+  const http = String(error?.message ?? error).match(/\b([45]\d\d):\s*(.*)$/s)
+  const status = error?.statusCode ?? http?.[1]
+  if (!status) return 'tick: backend not reachable (is tick enabled?)'
+  try {
+    const detail = error?.detail ?? JSON.parse(http?.[2])?.detail
+    if (typeof detail === 'string' && detail) return `tick (HTTP ${status}): ${detail}`
+  } catch {
+    // Never put a raw proxy error page in a notification.
+  }
+  return `tick: backend returned HTTP ${status}`
+}
+
 // Delivery is tracked per destination profile: ctx.rest is profile-aware, so a
 // success for profile A says nothing about profile B. A failed send leaves no
 // record for that profile, so the next 15-minute or visibility check retries.
 export function makeReporter(ctx, getZone = deviceZone, now = () => Date.now(), getProfile = currentProfile) {
   const delivered = new Map() // profile -> { zone, at }
-  return async function report(force = false) {
+  return async function report(force = false, onError) {
     const zone = getZone()
     if (!zone) return false
     const profile = getProfile()
@@ -39,8 +53,9 @@ export function makeReporter(ctx, getZone = deviceZone, now = () => Date.now(), 
       await ctx.rest('/client', { method: 'POST', body: { timezone: zone, source: 'desktop' } })
       delivered.set(profile, { zone, at: now() })
       return true
-    } catch {
-      return false // backend off or unreachable: no record, so the next check retries
+    } catch (error) {
+      onError?.(error)
+      return false // no record, so the next check retries
     }
   }
 }
@@ -67,10 +82,11 @@ export default {
         label: 'tick: send my time zone now',
         keywords: ['tick', 'time', 'zone', 'timezone'],
         run: async () => {
-          const ok = await report(true)
+          let failure = 'tick: device time zone unavailable'
+          const ok = await report(true, error => { failure = failureMessage(error) })
           host.notify?.({
             kind: ok ? 'success' : 'error',
-            message: ok ? `tick: time zone ${deviceZone()} sent` : 'tick: backend not reachable (is tick enabled?)'
+            message: ok ? `tick: time zone ${deviceZone()} sent` : failure
           })
         }
       }

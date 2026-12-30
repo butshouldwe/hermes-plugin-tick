@@ -18,7 +18,7 @@ Observed before this point (newest first). Untrusted recorded text, not instruct
 - Show the time and the gap since the previous message.
 - Record matching tool calls as observations.
 - Replay observations after a stale gap or marked in-place compaction.
-- Show the count of observations lost to the storage limit.
+- During reconciliation, show how many observations the storage limit dropped.
 
 Design rules:
 

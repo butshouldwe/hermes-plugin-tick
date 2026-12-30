@@ -1156,10 +1156,10 @@ class Tick:
                    gap: float | None, label: str) -> list[str]:
         cfg = self.cfg
         out: list[str] = []
-        dropped = data.get("obs_dropped", 0)
-        if dropped:
-            out.append(f"{label} observations dropped (storage limit): {dropped}")
         if stale or compacted:
+            dropped = data.get("obs_dropped", 0)
+            if dropped:
+                out.append(f"{label} observations dropped (storage limit): {dropped}")
             n = max(1, cfg.reconcile_lines)
             why = [f"stale gap ({_ago(gap)})"] if stale else []
             if compacted:
