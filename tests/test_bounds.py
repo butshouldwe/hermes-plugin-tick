@@ -67,7 +67,8 @@ def test_observation_overflow_counts_without_text_after_restart(monkeypatch, tmp
     raw = path.read_text()
     ctx = start()
     text = turn(ctx)
-    assert "observations dropped (storage limit): 2" in text
+    assert "observations dropped" not in text
+    assert "observations dropped" not in turn(ctx)
     ctx.hooks["pre_auxiliary_call"](aux_task="compression", session_id="s1")
     replay = turn(ctx)
     assert "observations dropped (storage limit): 2" in replay

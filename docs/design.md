@@ -72,8 +72,8 @@ default.
 - The observation cap keeps the newest entries by timestamp, even when a
   legacy ledger is out of order. It trims before save and before replay.
   Only entries trimmed by the storage cap increment `obs_dropped`, an
-  optional nonnegative integer in the same session record. Turns show
-  the number when non-zero, without carrying dropped text.
+  optional nonnegative integer in the same session record. Only stale or
+  post-compaction turns show a non-zero count, without carrying dropped text.
 - Every `DEFAULTS` key is in `config_schema` with the same default, and in the
   README.
 - A malformed higher-priority zone record never hides a valid lower one.

@@ -81,6 +81,27 @@ test('backend errors are swallowed and retried next time', async () => {
   assert.equal(ctx.calls.length, 2)
 })
 
+test('the palette distinguishes backend refusals from connection failures', async t => {
+  const ctx = fakeCtx()
+  const notify = t.mock.method(sdk.host, 'notify')
+  plugin.register(ctx)
+  const palette = ctx.contributions.find(c => c.area === sdk.PALETTE_AREA)
+  for (const [error, expected] of [
+    ['400: {"detail":"timezone must be an IANA zone such as America/New_York"}', /IANA zone/],
+    ['Error invoking remote method: Error: 503: {"detail":"tick: shared state unavailable: busy"}', /shared state unavailable/],
+    [{ statusCode: 503, detail: 'tick: shared state unavailable' }, /shared state unavailable/],
+    ['500: Internal Server Error', /HTTP 500/],
+    ['Failed to fetch', /backend not reachable/]
+  ]) {
+    ctx.rest = async () => { throw typeof error === 'string' ? new Error(error) : error }
+    await palette.data.run()
+    const notice = notify.mock.calls.at(-1).arguments[0]
+    assert.equal(notice.kind, 'error')
+    assert.match(notice.message, expected)
+  }
+  assert.equal(notify.mock.callCount(), 5)
+})
+
 test('empty zone sends nothing', async () => {
   const ctx = fakeCtx()
   const report = makeReporter(ctx, () => '', () => 0)
